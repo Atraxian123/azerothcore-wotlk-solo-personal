@@ -17,6 +17,7 @@
 
 #include "mpq_libmpq04.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -86,33 +87,92 @@ namespace
 
 void CollectPatchArchives(std::string const& dir, std::string const& prefix, std::vector<std::string>& out)
 {
+    // Matches, case insensitively, in <dir>:
+    //   <prefix>.MPQ                 (base archive, always first)
+    //   <prefix>-<suffix>[.MPQ]      where <suffix> is either any number of digits [0-9]
+    //                                or 1 to 3 characters of [0-9A-Z]
+    // Each candidate can either be an MPQ file or a loose folder (a folder may omit the ".MPQ" extension).
+    // Load order, the later one overrides the earlier ones:
+    //   1. base archive
+    //   2. all-digit suffixes, in numerical order        (-1, -2, -10, -123, -1234)
+    //   3. any other suffix, in alphabetical order       (-A, -AB, -ZZZ, and mixed ones like -1A)
+    // so PATCH-1 is always the first patch and PATCH-ZZZ always the last one.
+    constexpr std::size_t MaxSuffixLength = 3;
+
+    struct Candidate
+    {
+        uint32 group;           // 0 = base, 1 = numeric, 2 = alphabetical
+        uint64_t number;        // numeric value for group 1
+        std::string suffix;     // lowercase suffix, tie breaker / alphabetical key
+        bool isDirectory;       // loose folder after an MPQ file with the same key
+        std::string path;
+    };
+
     std::string const lowPrefix = LowerAscii(prefix);
-    std::vector<std::pair<uint32, std::string>> found;   // sort key, path
+    std::vector<Candidate> found;
 
     std::error_code ec;
     for (std::filesystem::directory_iterator it(dir.empty() ? "." : dir, ec), end; !ec && it != end; it.increment(ec))
     {
+        std::error_code statEc;
+        bool const isDirectory = it->is_directory(statEc);
+
         std::string name = LowerAscii(it->path().filename().string());
-        if (name.size() < lowPrefix.size() + 4 || name.compare(0, lowPrefix.size(), lowPrefix) != 0 || name.compare(name.size() - 4, 4, ".mpq") != 0)
+        if (name.size() < lowPrefix.size() || name.compare(0, lowPrefix.size(), lowPrefix) != 0)
             continue;
 
-        std::string middle = name.substr(lowPrefix.size(), name.size() - lowPrefix.size() - 4);
-        uint32 key;
-        if (middle.empty())
-            key = 0;
-        else if (middle.size() >= 2 && middle[0] == '-' && std::all_of(middle.begin() + 1, middle.end(), [](char c) { return c >= '0' && c <= '9'; }))
-            key = 1 + uint32(std::min<unsigned long>(std::stoul(middle.substr(1)), 100000ul));
-        else if (middle.size() == 2 && middle[0] == '-' && middle[1] >= 'a' && middle[1] <= 'z')
-            key = 200000 + uint32(middle[1] - 'a');
-        else
+        // strip the extension: required for files, optional for loose folders
+        if (name.size() >= lowPrefix.size() + 4 && name.compare(name.size() - 4, 4, ".mpq") == 0)
+            name.resize(name.size() - 4);
+        else if (!isDirectory)
             continue;
 
-        found.emplace_back(key, it->path().string());
+        std::string middle = name.substr(lowPrefix.size());
+
+        Candidate candidate{ 0, 0, "", isDirectory, it->path().string() };
+        if (!middle.empty())
+        {
+            if (middle.size() < 2 || middle[0] != '-')
+                continue;
+
+            candidate.suffix = middle.substr(1);
+            if (!std::all_of(candidate.suffix.begin(), candidate.suffix.end(),
+                [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z'); }))
+                continue;
+
+            if (std::all_of(candidate.suffix.begin(), candidate.suffix.end(), [](char c) { return c >= '0' && c <= '9'; }))
+            {
+                // numeric suffixes have no length limit, the value saturates to avoid overflow
+                candidate.group = 1;
+                for (char c : candidate.suffix)
+                    candidate.number = std::min<uint64_t>(candidate.number * 10 + uint64_t(c - '0'), 1000000000000000000ull);
+            }
+            else
+            {
+                if (candidate.suffix.size() > MaxSuffixLength)
+                    continue;
+                candidate.group = 2;
+            }
+        }
+
+        found.push_back(std::move(candidate));
     }
 
-    std::sort(found.begin(), found.end());
-    for (auto const& entry : found)
-        out.push_back(entry.second);
+    std::sort(found.begin(), found.end(), [](Candidate const& a, Candidate const& b)
+    {
+        if (a.group != b.group)
+            return a.group < b.group;
+        if (a.number != b.number)
+            return a.number < b.number;
+        if (a.suffix != b.suffix)
+            return a.suffix < b.suffix;
+        if (a.isDirectory != b.isDirectory)
+            return !a.isDirectory;
+        return a.path < b.path;
+    });
+
+    for (Candidate const& candidate : found)
+        out.push_back(candidate.path);
 }
 
 MPQArchive::MPQArchive(const char* filename)

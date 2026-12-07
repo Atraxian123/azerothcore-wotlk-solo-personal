@@ -45,10 +45,16 @@ namespace ADT
         uint16 Flags;
         uint16 DoodadSet;
         uint16 NameSet;
-        uint16 Scale;
+        uint16 Scale;   // fixed point, 1024 = 1.0 (0 = unscaled)
     };
 }
 #pragma pack(pop)
+
+// Returns the scale factor of a WMO placement. A value of 0 means the field is unused (scale 1.0)
+inline float GetWmoScale(ADT::MODF const& mapObjDef)
+{
+    return mapObjDef.Scale ? mapObjDef.Scale / 1024.0f : 1.0f;
+}
 
 class ADTFile
 {

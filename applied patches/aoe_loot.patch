@@ -1,0 +1,460 @@
+diff -ruN a/src/server/apps/worldserver/worldserver.conf.dist b/src/server/apps/worldserver/worldserver.conf.dist
+--- a/src/server/apps/worldserver/worldserver.conf.dist	2026-11-02 06:32:14.877973134 +0000
++++ b/src/server/apps/worldserver/worldserver.conf.dist	2026-11-02 06:32:15.101747169 +0000
+@@ -71,6 +71,7 @@
+ #    CUSTOM
+ #    DEBUG
+ #    DYNAMIC RESPAWN SETTINGS
++#    AOE LOOT
+ #
+ ###################################################################################################
+ 
+@@ -4837,6 +4838,31 @@
+ 
+ #
+ ###################################################################################################
++
++###################################################################################################
++# AOE LOOT
++#
++#    Enabled
++#        Description: When enabled, looting a corpse also lists in the loot window the items and gold of
++#                     every other lootable corpse within AoELootRadius yards that the player is
++#                     allowed to loot. Taking such an item removes it from its own corpse.
++#                     Plain items, the player's quest items and gold are merged; corpses using
++#                     group loot, need before greed or master loot are skipped.
++#        Default:     1 - (Enabled)
++#                     0 - (Disabled)
++
++[AoE Loot]
++Enabled = 1
++
++#
++#    AoELootRadius
++#        Description: Radius in yards around the player in which other corpses are merged.
++#        Default:     15
++
++AoELootRadius = 15
++
++#
++###################################################################################################
+ 
+ ###################################################################################################
+ #                                                                                                 #
+diff -ruN a/src/server/game/Entities/Player/Player.cpp b/src/server/game/Entities/Player/Player.cpp
+--- a/src/server/game/Entities/Player/Player.cpp	2026-11-02 06:32:14.918924787 +0000
++++ b/src/server/game/Entities/Player/Player.cpp	2026-11-02 06:32:15.148528867 +0000
+@@ -7842,6 +7842,11 @@
+     if (ObjectGuid lguid = GetLootGUID())
+         m_session->DoLootRelease(lguid);
+ 
++    m_aoeLootEntries.clear();
++    m_aoeGoldSources.clear();
++    m_aoeLootSlotBase = 0;
++    Creature* aoePrimary = nullptr;
++
+     Loot* loot = 0;
+     PermissionTypes permission = ALL_PERMISSION;
+ 
+@@ -8064,6 +8069,7 @@
+         }
+ 
+         loot = &creature->loot;
++        aoePrimary = creature;
+ 
+         if (loot_type == LOOT_PICKPOCKETING)
+         {
+@@ -8213,10 +8219,17 @@
+     {
+         SetLootGUID(guid);
+ 
++        // AoE loot: borrow the items of nearby corpses (plain corpse loot only)
++        std::vector<LootViewExtraItem> aoeItems;
++        uint32 aoeGold = 0;
++        if (aoePrimary && loot_type == LOOT_CORPSE &&
++            (permission == OWNER_PERMISSION || permission == ALL_PERMISSION || permission == ROUND_ROBIN_PERMISSION))
++            BuildAoELoot(aoePrimary, loot, permission, aoeItems, aoeGold);
++
+         WorldPacket data(SMSG_LOOT_RESPONSE, (9 + 50));         // we guess size
+         data << guid;
+         data << uint8(loot_type);
+-        data << LootView(*loot, this, permission);
++        data << LootView(*loot, this, permission, aoeItems.empty() ? nullptr : &aoeItems, aoeGold);
+ 
+         SendDirectMessage(&data);
+ 
+@@ -8230,6 +8243,100 @@
+         SendLootError(guid, LOOT_ERROR_DIDNT_KILL);
+ }
+ 
++// AoE loot: collect the items of all other lootable corpses around the player. They are shown in
++// virtual slots placed after the real slots of the corpse being looted.
++void Player::BuildAoELoot(Creature* primary, Loot* primaryLoot, PermissionTypes /*permission*/, std::vector<LootViewExtraItem>& extraItems, uint32& extraGold)
++{
++    m_aoeLootEntries.clear();
++    m_aoeGoldSources.clear();
++    extraGold = 0;
++    m_aoeLootSlotBase = 0;
++
++    if (!sWorld->getBoolConfig(CONFIG_AOE_LOOT_ENABLED))
++        return;
++
++    uint32 const base = primaryLoot->GetMaxSlotInLootFor(this);
++    // the client cannot show more than MAX_NR_LOOT_ITEMS slots; gold takes no slot
++    uint32 room = base < MAX_NR_LOOT_ITEMS ? MAX_NR_LOOT_ITEMS - base : 0;
++
++    std::list<Creature*> corpses;
++    GetDeadCreatureListInGrid(corpses, sWorld->getFloatConfig(CONFIG_AOE_LOOT_RADIUS));
++    corpses.sort([this](Creature const* a, Creature const* b) { return GetExactDistSq(a) < GetExactDistSq(b); });
++
++    m_aoeLootSlotBase = uint8(base);
++
++    for (Creature* corpse : corpses)
++    {
++        if (!corpse || corpse == primary || corpse->IsAlive() || !corpse->HasDynamicFlag(UNIT_DYNFLAG_LOOTABLE))
++            continue;
++
++        Loot& l = corpse->loot;
++        // untouched corpse (NONE) or plain corpse loot; skip skinning / pickpocket loot
++        if (l.loot_type != LOOT_NONE && l.loot_type != LOOT_CORPSE)
++            continue;
++
++        // same permission rules as a direct loot, restricted to the cases that need no rolls
++        Group* recipientGroup = corpse->GetLootRecipientGroup();
++        if (recipientGroup)
++        {
++            if (GetGroup() != recipientGroup)
++                continue;
++
++            switch (recipientGroup->GetLootMethod())
++            {
++                case FREE_FOR_ALL:
++                    break;
++                case ROUND_ROBIN:
++                    if (l.roundRobinPlayer && l.roundRobinPlayer != GetGUID())
++                        continue;
++                    break;
++                default: // group loot, need before greed, master loot
++                    continue;
++            }
++        }
++        else if (corpse->GetLootRecipient() != this)
++            continue;
++
++        if (l.gold)
++        {
++            extraGold += l.gold;
++            m_aoeGoldSources.push_back(corpse->GetGUID());
++        }
++
++        for (uint8 i = 0; i < l.items.size() && room; ++i)
++        {
++            LootItem const& item = l.items[i];
++            if (item.is_looted || item.freeforall || !item.conditions.empty() || item.is_blocked || item.rollWinnerGUID)
++                continue;
++
++            if (!item.AllowedForPlayer(this, l.sourceWorldObjectGUID))
++                continue;
++
++            extraItems.push_back({ uint8(base + m_aoeLootEntries.size()), &item });
++            m_aoeLootEntries.push_back({ corpse->GetGUID(), i, item.itemid });
++            --room;
++        }
++
++        // quest items of this player
++        QuestItemMap const& questItems = l.GetPlayerQuestItems();
++        QuestItemMap::const_iterator qitr = questItems.find(GetGUID());
++        if (qitr != questItems.end())
++        {
++            for (std::size_t qi = 0; qi < qitr->second->size() && room; ++qi)
++            {
++                QuestItem const& qitem = (*qitr->second)[qi];
++                LootItem const& item = l.quest_items[qitem.index];
++                if (qitem.is_looted || item.is_looted || item.follow_loot_rules || !HasQuestForItem(item.itemid))
++                    continue;
++
++                extraItems.push_back({ uint8(base + m_aoeLootEntries.size()), &item });
++                m_aoeLootEntries.push_back({ corpse->GetGUID(), uint8(l.items.size() + qi), item.itemid });
++                --room;
++            }
++        }
++    }
++}
++
+ void Player::SendLootError(ObjectGuid guid, LootError error)
+ {
+     WorldPacket data(SMSG_LOOT_RESPONSE, 10);
+@@ -8247,6 +8354,10 @@
+ 
+ void Player::SendNotifyLootItemRemoved(uint8 lootSlot)
+ {
++    // AoE pickup: the slot index is relative to another corpse, the handler sends the right one
++    if (m_aoePickupInProgress)
++        return;
++
+     WorldPacket data(SMSG_LOOT_REMOVED, 1);
+     data << uint8(lootSlot);
+     SendDirectMessage(&data);
+diff -ruN a/src/server/game/Entities/Player/Player.h b/src/server/game/Entities/Player/Player.h
+--- a/src/server/game/Entities/Player/Player.h	2026-11-02 06:32:14.921431493 +0000
++++ b/src/server/game/Entities/Player/Player.h	2026-11-02 06:32:15.150530664 +0000
+@@ -2018,6 +2018,23 @@
+     [[nodiscard]] ObjectGuid GetLootGUID() const { return m_lootGuid; }
+     void SetLootGUID(ObjectGuid guid) { m_lootGuid = guid; }
+ 
++    // AoE loot: items of nearby corpses shown in the window of the corpse being looted
++    struct AoELootEntry
++    {
++        ObjectGuid sourceGUID;   // corpse the item really lives in
++        uint8 sourceSlot;        // slot of the item inside that corpse's Loot
++        uint32 itemId;           // sanity check against stale entries
++    };
++    void BuildAoELoot(Creature* primary, Loot* primaryLoot, PermissionTypes permission, std::vector<LootViewExtraItem>& extraItems, uint32& extraGold);
++    [[nodiscard]] std::vector<ObjectGuid> const& GetAoEGoldSources() const { return m_aoeGoldSources; }
++    [[nodiscard]] bool IsAoELootSlot(uint8 slot) const { return slot >= m_aoeLootSlotBase && (slot - m_aoeLootSlotBase) < m_aoeLootEntries.size(); }
++    [[nodiscard]] uint8 GetAoELootSlotBase() const { return m_aoeLootSlotBase; }
++    [[nodiscard]] AoELootEntry const* GetAoELootEntry(uint8 slot) const { return IsAoELootSlot(slot) ? &m_aoeLootEntries[slot - m_aoeLootSlotBase] : nullptr; }
++    void InvalidateAoELootEntry(uint8 slot) { if (IsAoELootSlot(slot)) m_aoeLootEntries[slot - m_aoeLootSlotBase].itemId = 0; }
++    void SetAoEPickupInProgress(bool v) { m_aoePickupInProgress = v; }
++    std::vector<ObjectGuid> TakeAoEGoldSources() { std::vector<ObjectGuid> out; out.swap(m_aoeGoldSources); return out; }
++    std::vector<AoELootEntry> TakeAoELootEntries() { std::vector<AoELootEntry> out; out.swap(m_aoeLootEntries); return out; }
++
+     void RemovedInsignia(Player* looterPlr);
+ 
+     [[nodiscard]] WorldSession* GetSession() const { return m_session; }
+@@ -2824,6 +2841,10 @@
+ 
+     void outDebugValues() const;
+     ObjectGuid m_lootGuid;
++    std::vector<AoELootEntry> m_aoeLootEntries;
++    std::vector<ObjectGuid> m_aoeGoldSources;   // corpses whose gold is merged into the window
++    uint8 m_aoeLootSlotBase{0};
++    bool m_aoePickupInProgress{false};
+ 
+     TeamId m_team;
+     uint32 m_nextSave; // pussywizard
+diff -ruN a/src/server/game/Handlers/LootHandler.cpp b/src/server/game/Handlers/LootHandler.cpp
+--- a/src/server/game/Handlers/LootHandler.cpp	2026-11-02 06:32:14.938873434 +0000
++++ b/src/server/game/Handlers/LootHandler.cpp	2026-11-02 06:32:15.171103230 +0000
+@@ -27,6 +27,7 @@
+ #include "Opcodes.h"
+ #include "Player.h"
+ #include "ScriptMgr.h"
++#include "World.h"
+ #include "WorldPacket.h"
+ #include "WorldSession.h"
+ 
+@@ -95,6 +96,44 @@
+ 
+     sScriptMgr->OnPlayerAfterCreatureLoot(player);
+ 
++    // AoE loot: slots after the real ones belong to other corpses around the player
++    if (lguid.IsCreatureOrVehicle())
++    {
++        if (Player::AoELootEntry const* aoeEntry = player->GetAoELootEntry(lootSlot))
++        {
++            Creature* source = aoeEntry->itemId ? player->GetMap()->GetCreature(aoeEntry->sourceGUID) : nullptr;
++            float const maxDist = sWorld->getFloatConfig(CONFIG_AOE_LOOT_RADIUS) + INTERACTION_DISTANCE;
++
++            // the corpse must still be lootable, in range, and still hold the item that was advertised
++            LootItem* advertised = nullptr;
++            if (source && !source->IsAlive() && source->HasDynamicFlag(UNIT_DYNFLAG_LOOTABLE) && source->IsWithinDist(player, maxDist))
++                advertised = source->loot.LootItemInSlot(aoeEntry->sourceSlot, player);
++
++            if (!advertised || advertised->itemid != aoeEntry->itemId)
++            {
++                // stale entry: drop it from the window
++                player->SendEquipError(EQUIP_ERR_ALREADY_LOOTED, nullptr, nullptr);
++                player->SendNotifyLootItemRemoved(lootSlot);
++                player->InvalidateAoELootEntry(lootSlot);
++                return;
++            }
++
++            // StoreLootItem notifies with the slot index of the source corpse, which means nothing
++            // in this window: mute it and send the virtual slot ourselves
++            InventoryResult aoeMsg;
++            player->SetAoEPickupInProgress(true);
++            LootItem* taken = player->StoreLootItem(aoeEntry->sourceSlot, &source->loot, aoeMsg);
++            player->SetAoEPickupInProgress(false);
++
++            if (taken && aoeMsg == EQUIP_ERR_OK)
++            {
++                player->SendNotifyLootItemRemoved(lootSlot);
++                player->InvalidateAoELootEntry(lootSlot);
++            }
++            return;
++        }
++    }
++
+     InventoryResult msg;
+     LootItem* lootItem = player->StoreLootItem(lootSlot, loot, msg);
+     if (msg != EQUIP_ERR_OK && lguid.IsItem() && loot->loot_type != LOOT_CORPSE)
+@@ -177,6 +216,26 @@
+             return;                                         // unlootable type
+     }
+ 
++    // AoE loot: pull the gold of the nearby corpses shown in this window into the corpse being looted
++    if (loot && guid.IsCreatureOrVehicle() && loot->loot_type == LOOT_CORPSE)
++    {
++        float const maxDist = sWorld->getFloatConfig(CONFIG_AOE_LOOT_RADIUS) + INTERACTION_DISTANCE;
++        for (ObjectGuid const& sourceGuid : player->GetAoEGoldSources())
++        {
++            Creature* source = player->GetMap()->GetCreature(sourceGuid);
++            if (!source || source->IsAlive() || !source->HasDynamicFlag(UNIT_DYNFLAG_LOOTABLE) || !source->IsWithinDist(player, maxDist))
++                continue;
++
++            Loot& sourceLoot = source->loot;
++            if (!sourceLoot.gold || (sourceLoot.loot_type != LOOT_NONE && sourceLoot.loot_type != LOOT_CORPSE))
++                continue;
++
++            loot->gold += sourceLoot.gold;
++            sourceLoot.gold = 0;
++            sourceLoot.NotifyMoneyRemoved();   // tell anyone else looking at that corpse
++        }
++    }
++
+     if (loot)
+     {
+         sScriptMgr->OnPlayerBeforeLootMoney(player, loot);
+@@ -272,6 +331,10 @@
+     Player*  player = GetPlayer();
+     Loot*    loot;
+ 
++    // AoE loot: other corpses that were shown in this window
++    std::vector<Player::AoELootEntry> aoeEntries = player->TakeAoELootEntries();
++    std::vector<ObjectGuid> aoeGoldSources = player->TakeAoEGoldSources();
++
+     player->SetLootGUID(ObjectGuid::Empty);
+     player->SendLootRelease(lguid);
+ 
+@@ -280,6 +343,40 @@
+     if (!player->IsInWorld())
+         return;
+ 
++    // Release those corpses the same way a directly looted corpse is released
++    GuidSet aoeSources;
++    for (Player::AoELootEntry const& entry : aoeEntries)
++        aoeSources.insert(entry.sourceGUID);
++    for (ObjectGuid const& goldGuid : aoeGoldSources)
++        aoeSources.insert(goldGuid);
++
++    for (ObjectGuid const& sourceGuid : aoeSources)
++    {
++        Creature* source = player->GetMap()->GetCreature(sourceGuid);
++        if (!source || source->IsAlive() || !source->HasDynamicFlag(UNIT_DYNFLAG_LOOTABLE))
++            continue;
++
++        Loot* sourceLoot = &source->loot;
++        if (sourceLoot->isLooted())
++        {
++            source->AllLootRemovedFromCorpse();
++            source->RemoveDynamicFlag(UNIT_DYNFLAG_LOOTABLE);
++            sourceLoot->clear();
++        }
++        else
++        {
++            if (player->GetGUID() == sourceLoot->roundRobinPlayer)
++            {
++                sourceLoot->roundRobinPlayer.Clear();
++
++                if (Group* group = player->GetGroup())
++                    group->SendLooter(source, nullptr);
++            }
++
++            source->ForceValuesUpdateAtIndex(UNIT_DYNAMIC_FLAGS);
++        }
++    }
++
+     if (lguid.IsGameObject())
+     {
+         GameObject* go = GetPlayer()->GetMap()->GetGameObject(lguid);
+diff -ruN a/src/server/game/Loot/LootMgr.cpp b/src/server/game/Loot/LootMgr.cpp
+--- a/src/server/game/Loot/LootMgr.cpp	2026-11-02 06:32:14.940955959 +0000
++++ b/src/server/game/Loot/LootMgr.cpp	2026-11-02 06:32:15.173303729 +0000
+@@ -984,7 +984,7 @@
+ 
+     uint8 itemsShown = 0;
+ 
+-    b << uint32(l.gold);                                    //gold
++    b << uint32(l.gold + lv.extraGold);                     //gold (AoE loot adds the gold of nearby corpses)
+ 
+     std::size_t count_pos = b.wpos();                            // pos of item count byte
+     b << uint8(0);                                          // item count placeholder
+@@ -1224,6 +1224,18 @@
+         }
+     }
+ 
++    // AoE loot: items borrowed from nearby corpses, in virtual slots after the real ones
++    if (lv.extraItems)
++    {
++        for (LootViewExtraItem const& extra : *lv.extraItems)
++        {
++            b << extra.slot;
++            b << *extra.item;
++            b << uint8(slotType);
++            ++itemsShown;
++        }
++    }
++
+     //update number of items shown
+     b.put<uint8>(count_pos, itemsShown);
+ 
+diff -ruN a/src/server/game/Loot/LootMgr.h b/src/server/game/Loot/LootMgr.h
+--- a/src/server/game/Loot/LootMgr.h	2026-11-02 06:32:14.941015744 +0000
++++ b/src/server/game/Loot/LootMgr.h	2026-11-02 06:32:15.173640816 +0000
+@@ -401,13 +401,22 @@
+     LootValidatorRefMgr i_LootValidatorRefMgr;
+ };
+ 
++// Item borrowed from another corpse (AoE loot), shown in a virtual slot after the real ones
++struct LootViewExtraItem
++{
++    uint8 slot;
++    LootItem const* item;
++};
++
+ struct LootView
+ {
+     Loot& loot;
+     Player* viewer;
+     PermissionTypes permission;
+-    LootView(Loot& _loot, Player* _viewer, PermissionTypes _permission = ALL_PERMISSION)
+-        : loot(_loot), viewer(_viewer), permission(_permission) {}
++    std::vector<LootViewExtraItem> const* extraItems;
++    uint32 extraGold;
++    LootView(Loot& _loot, Player* _viewer, PermissionTypes _permission = ALL_PERMISSION, std::vector<LootViewExtraItem> const* _extraItems = nullptr, uint32 _extraGold = 0)
++        : loot(_loot), viewer(_viewer), permission(_permission), extraItems(_extraItems), extraGold(_extraGold) {}
+ };
+ 
+ extern LootStore LootTemplates_Creature;
+diff -ruN a/src/server/game/World/WorldConfig.cpp b/src/server/game/World/WorldConfig.cpp
+--- a/src/server/game/World/WorldConfig.cpp	2026-11-02 06:32:14.971611670 +0000
++++ b/src/server/game/World/WorldConfig.cpp	2026-11-02 06:32:15.218107287 +0000
+@@ -21,6 +21,8 @@
+ void WorldConfig::BuildConfigCache()
+ {
+     SetConfigValue<bool>(CONFIG_ALLOW_TICKETS, "AllowTickets", true);
++    SetConfigValue<bool>(CONFIG_AOE_LOOT_ENABLED, "Enabled", false, ConfigValueCache::Reloadable::Yes);
++    SetConfigValue<float>(CONFIG_AOE_LOOT_RADIUS, "AoELootRadius", 15.0f, ConfigValueCache::Reloadable::Yes, [](float const& value) { return value > 0.0f; }, "> 0");
+     SetConfigValue<bool>(CONFIG_DELETE_CHARACTER_TICKET_TRACE, "DeletedCharacterTicketTrace", false);
+ 
+     ///- Send server info on login?
+diff -ruN a/src/server/game/World/WorldConfig.h b/src/server/game/World/WorldConfig.h
+--- a/src/server/game/World/WorldConfig.h	2026-11-02 06:32:14.971687348 +0000
++++ b/src/server/game/World/WorldConfig.h	2026-11-02 06:32:15.218444995 +0000
+@@ -90,6 +90,7 @@
+     CONFIG_SHOW_BAN_IN_WORLD,
+     CONFIG_AUTOBROADCAST,
+     CONFIG_ALLOW_TICKETS,
++    CONFIG_AOE_LOOT_ENABLED,
+     CONFIG_DELETE_CHARACTER_TICKET_TRACE,
+     CONFIG_LFG_CAST_DESERTER,
+     CONFIG_LFG_ALLOW_COMPLETED,
+@@ -152,6 +153,7 @@
+     CONFIG_MAX_RECRUIT_A_FRIEND_DISTANCE,
+     CONFIG_SIGHT_MONSTER,
+     CONFIG_LISTEN_RANGE_SAY,
++    CONFIG_AOE_LOOT_RADIUS,
+     CONFIG_LISTEN_RANGE_TEXTEMOTE,
+     CONFIG_LISTEN_RANGE_YELL,
+     CONFIG_CREATURE_LEASH_RADIUS,

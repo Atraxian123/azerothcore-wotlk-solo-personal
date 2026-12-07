@@ -572,7 +572,8 @@ void MapObject::Extract(ADT::MODF const& mapObjDef, char const* WmoInstName, uin
     bounds.min = fixCoords(mapObjDef.Bounds.min);
     bounds.max = fixCoords(mapObjDef.Bounds.max);
 
-    float scale = 1.0f;
+    // MODF scale is stored as a fixed point value (1024 = 1.0). Zero means "not set" (unscaled)
+    float scale = GetWmoScale(mapObjDef);
     uint32 uniqueId = GenerateUniqueObjectId(mapObjDef.UniqueId, 0);
     uint32 flags = MOD_HAS_BOUND;
     if (tileX == 65 && tileY == 65) flags |= MOD_WORLDSPAWN;

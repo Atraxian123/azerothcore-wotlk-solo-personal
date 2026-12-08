@@ -15,8 +15,13 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "TileAssembler.h"
 
@@ -24,23 +29,49 @@ int main(int argc, char* argv[])
 {
     std::string src = "Buildings";
     std::string dest = "vmaps";
+    unsigned int threads = std::thread::hardware_concurrency();
+    bool force = false;
 
-    if (argc > 3)
+    // [--threads <N>] [<raw data dir> [<vmap dest dir>]]
+    std::vector<std::string> positional;
+    bool badArguments = false;
+    for (int i = 1; i < argc; ++i)
     {
-        std::cout << "usage: " << argv[0] << " <raw data dir> <vmap dest dir>" << std::endl;
+        if (strcmp(argv[i], "--threads") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                badArguments = true;
+                break;
+            }
+            threads = static_cast<unsigned int>(std::max(0, atoi(argv[++i])));
+        }
+        else if (strcmp(argv[i], "--force") == 0)
+            force = true;
+        else
+            positional.emplace_back(argv[i]);
+    }
+
+    if (badArguments || positional.size() > 2)
+    {
+        std::cout << "usage: " << argv[0] << " [--threads <N>] [--force] <raw data dir> <vmap dest dir>" << std::endl;
+        std::cout << "  --threads <N> : number of worker threads (default: number of hardware threads)" << std::endl;
+        std::cout << "  --force       : convert every model again, even if its .vmo is newer than the raw model" << std::endl;
         return 1;
     }
-    else
-    {
-        if (argc > 1)
-            src = argv[1];
-        if (argc > 2)
-            dest = argv[2];
-    }
+
+    if (positional.size() > 0)
+        src = positional[0];
+    if (positional.size() > 1)
+        dest = positional[1];
+
+    threads = std::max(1u, threads);
 
     std::cout << "using " << src << " as source directory and writing output to " << dest << std::endl;
 
     VMAP::TileAssembler* ta = new VMAP::TileAssembler(src, dest);
+    ta->SetThreads(threads);
+    ta->SetForce(force);
 
     if (!ta->convertWorld2())
     {

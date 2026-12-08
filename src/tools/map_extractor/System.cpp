@@ -20,7 +20,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <set>
 #include <unordered_map>
 #include <cstring>
@@ -96,6 +98,7 @@ float CONF_use_minHeight = -500.0f;
 
 // This option allow use float to int conversion
 bool  CONF_allow_float_to_int   = true;
+bool  CONF_force                = false;    // -F: extract everything, ignore up-to-date maps
 float CONF_float_to_int8_limit  = 2.0f;      // Max accuracy = val/256
 float CONF_float_to_int16_limit = 2048.0f;   // Max accuracy = val/65536
 float CONF_flat_height_delta_limit = 0.005f; // If max - min less this value - surface is flat
@@ -194,6 +197,76 @@ bool FileExists( const char* FileName )
     return false;
 }
 
+// ---- up to date check -------------------------------------------------------------------------
+// A map tile is only extracted again when one of the things it is made from is newer than it:
+// any opened archive (MPQ file or loose folder, recursively) or this program itself. The options
+// that change the content of the tiles are kept in a stamp file next to them.
+using FileTime = std::filesystem::file_time_type;
+
+static std::string g_programPath;
+
+static FileTime NewestFileTime(std::filesystem::path const& path)
+{
+    std::error_code ec;
+    FileTime newest = FileTime::min();
+    if (std::filesystem::is_directory(path, ec))
+    {
+        for (std::filesystem::recursive_directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec))
+        {
+            std::error_code fileEc;
+            if (!it->is_regular_file(fileEc))
+                continue;
+
+            FileTime const time = std::filesystem::last_write_time(it->path(), fileEc);
+            if (!fileEc && time > newest)
+                newest = time;
+        }
+    }
+    else
+    {
+        FileTime const time = std::filesystem::last_write_time(path, ec);
+        if (!ec)
+            newest = time;
+    }
+    return newest;
+}
+
+static FileTime ProgramWriteTime()
+{
+    std::error_code ec;
+    std::filesystem::path program;
+#if defined(__linux__)
+    program = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec)
+        program.clear();
+#endif
+    if (program.empty())
+        program = g_programPath;
+
+    FileTime time = std::filesystem::last_write_time(program, ec);
+    if (ec && !program.has_extension())
+    {
+        ec.clear();
+        time = std::filesystem::last_write_time(program.string() + ".exe", ec);
+    }
+    return ec ? FileTime::min() : time;
+}
+
+static FileTime NewestOpenArchiveTime()
+{
+    FileTime newest = FileTime::min();
+    for (MPQArchive* archive : gOpenArchives)
+    {
+        if (archive->path.empty())
+            continue;
+
+        FileTime const time = NewestFileTime(archive->path);
+        if (time > newest)
+            newest = time;
+    }
+    return newest;
+}
+
 void Usage(char* prg)
 {
     printf(
@@ -203,6 +276,7 @@ void Usage(char* prg)
         "-o set output path\n"\
         "-e extract only MAP(1)/DBC(2)/Camera(4) - standard: all(7)\n"\
         "-f height stored as int (less map size but lost some accuracy) 1 by default\n"\
+        "-F force the extraction of every map tile, even the ones that are already up to date\n"\
         "Example: %s -f 0 -i \"c:\\games\\game\"", prg, prg);
     exit(1);
 }
@@ -244,6 +318,9 @@ void HandleArgs(int argc, char* arg[])
                 {
                     Usage(arg[0]);
                 }
+                break;
+            case 'F':
+                CONF_force = true;
                 break;
             case 'f':
                 if (c + 1 < argc)                           // all ok
@@ -1030,6 +1107,37 @@ void ExtractMapsFromMpq(uint32 build)
     path += "/maps/";
     CreateDir(path);
 
+    // tiles are kept when they are newer than all the inputs and were made with the same options
+    std::string const stampPath = path + ".extract_stamp";
+    std::string const stamp = Acore::StringFormat("version=1 floatToInt={} build={}", CONF_allow_float_to_int ? 1 : 0, build);
+    bool canSkipUpToDate = false;
+    FileTime inputsTime = FileTime::min();
+    if (CONF_force)
+    {
+        printf("Forced extraction (-F), every tile will be extracted\n");
+    }
+    else
+    {
+        std::string previousStamp;
+        {
+            std::ifstream stampFile(stampPath);
+            std::getline(stampFile, previousStamp);
+        }
+
+        if (previousStamp != stamp)
+        {
+            printf("No matching extraction stamp found, every tile will be extracted\n");
+        }
+        else
+        {
+            inputsTime = std::max(NewestOpenArchiveTime(), ProgramWriteTime());
+            canSkipUpToDate = true;
+        }
+    }
+    uint32 tilesExtracted = 0;
+    uint32 tilesSkipped = 0;
+    bool allTilesOk = true;
+
     printf("Convert map files\n");
     for (uint32 z = 0; z < map_count; ++z)
     {
@@ -1054,13 +1162,50 @@ void ExtractMapsFromMpq(uint32 build)
                     continue;
                 mpqFileName = Acore::StringFormat(R"(World\Maps\{}\{}_{}_{}.adt)", map_ids[z].name, map_ids[z].name, x, y);
                 outputFileName = Acore::StringFormat("{}/maps/{:03}{:02}{:02}.map", output_path, map_ids[z].id, y, x);
-                ConvertADT(mpqFileName, outputFileName, y, x, build);
+
+                if (canSkipUpToDate)
+                {
+                    std::error_code ec;
+                    FileTime const outputTime = std::filesystem::last_write_time(outputFileName, ec);
+                    if (!ec && outputTime >= inputsTime)
+                    {
+                        ++tilesSkipped;
+                        continue;
+                    }
+                }
+
+                // written under a temporary name so an interrupted run can never leave a truncated tile
+                // that would look up to date the next time
+                std::string const tempFileName = outputFileName + ".tmp";
+                std::error_code ec;
+                if (ConvertADT(mpqFileName, tempFileName, y, x, build))
+                {
+                    std::filesystem::rename(tempFileName, outputFileName, ec);
+                    if (ec)
+                    {
+                        printf("Can't move '%s' to '%s': %s\n", tempFileName.c_str(), outputFileName.c_str(), ec.message().c_str());
+                        allTilesOk = false;
+                    }
+                    else
+                        ++tilesExtracted;
+                }
+                else
+                {
+                    std::filesystem::remove(tempFileName, ec);
+                }
             }
             // draw progress bar
             printf("Processing........................%d%%\r", (100 * (y + 1)) / WDT_MAP_SIZE);
         }
     }
     printf("\n");
+    printf("Map tiles: %u extracted, %u skipped (up to date)\n", tilesExtracted, tilesSkipped);
+
+    if (allTilesOk)
+    {
+        std::ofstream stampFile(stampPath, std::ios::trunc);
+        stampFile << stamp << '\n';
+    }
 }
 
 bool ExtractFile( char const* mpq_name, std::string const& filename )
@@ -1230,6 +1375,7 @@ int main(int argc, char* arg[])
     printf("Map & DBC Extractor\n");
     printf("===================\n\n");
 
+    g_programPath = arg[0];
     HandleArgs(argc, arg);
 
     int FirstLocale = -1;

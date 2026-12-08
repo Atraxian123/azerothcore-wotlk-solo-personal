@@ -1,0 +1,667 @@
+--- a/src/common/Collision/Maps/TileAssembler.h
++++ b/src/common/Collision/Maps/TileAssembler.h
+@@ -20,6 +20,7 @@
+ 
+ #include <G3D/Matrix3.h>
+ #include <G3D/Vector3.h>
++#include <atomic>
+ #include <map>
+ #include <memory>
+ #include <set>
+@@ -108,6 +109,8 @@
+         std::unordered_map<std::string, std::shared_ptr<std::vector<G3D::Vector3> const>> iM2VertexCache;
+         mutable std::shared_mutex iM2VertexCacheMutex;
+         uint32 iThreads{1};
++        bool iForce{false};
++        std::atomic<uint32> iModelsSkipped{0};
+ 
+         std::shared_ptr<std::vector<G3D::Vector3> const> GetM2Vertices(std::string const& name);
+         bool ExportMap(uint32 mapId, MapSpawns* spawns, std::vector<ModelSpawn*> const& mapSpawns);
+@@ -119,6 +122,9 @@
+         // number of worker threads used by convertWorld2 (at least 1)
+         void SetThreads(uint32 threads) { iThreads = threads ? threads : 1; }
+ 
++        // when set, model files are converted again even if their .vmo is newer than the raw model
++        void SetForce(bool force) { iForce = force; }
++
+         bool convertWorld2();
+         bool readMapSpawns();
+         bool calculateTransformedBound(ModelSpawn& spawn);
+--- a/src/common/Collision/Maps/TileAssembler.cpp
++++ b/src/common/Collision/Maps/TileAssembler.cpp
+@@ -25,6 +25,8 @@
+ #include <boost/filesystem.hpp>
+ #include <chrono>
+ #include <exception>
++#include <filesystem>
++#include <fstream>
+ #include <iomanip>
+ #include <mutex>
+ #include <set>
+@@ -120,6 +122,57 @@
+     }
+ }
+ 
++namespace
++{
++    bool SameFileContent(std::filesystem::path const& a, std::filesystem::path const& b)
++    {
++        std::error_code ec;
++        if (std::filesystem::file_size(a, ec) != std::filesystem::file_size(b, ec) || ec)
++            return false;
++
++        std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
++        if (!fa || !fb)
++            return false;
++
++        constexpr std::size_t BlockSize = 1 << 16;
++        std::vector<char> blockA(BlockSize), blockB(BlockSize);
++        while (fa && fb)
++        {
++            fa.read(blockA.data(), BlockSize);
++            fb.read(blockB.data(), BlockSize);
++            if (fa.gcount() != fb.gcount() || memcmp(blockA.data(), blockB.data(), std::size_t(fa.gcount())) != 0)
++                return false;
++        }
++        return true;
++    }
++
++    // Every output is written under a temporary name first. When the destination already holds exactly
++    // the same bytes it is left alone, so its modification time only changes when its content does:
++    // that is what tells the other tools (mmaps_generator) which data is really new.
++    // Returns false on failure, 'changed' tells if the destination was created or replaced.
++    bool FinalizeOutput(std::string const& tempPath, std::string const& finalPath, bool& changed)
++    {
++        std::error_code ec;
++        changed = false;
++        if (std::filesystem::exists(finalPath, ec) && SameFileContent(tempPath, finalPath))
++        {
++            std::filesystem::remove(tempPath, ec);
++            return true;
++        }
++
++        std::filesystem::rename(tempPath, finalPath, ec);
++        if (ec)
++        {
++            printf("Cannot move %s to %s: %s\n", tempPath.c_str(), finalPath.c_str(), ec.message().c_str());
++            std::filesystem::remove(tempPath, ec);
++            return false;
++        }
++
++        changed = true;
++        return true;
++    }
++}
++
+ namespace VMAP
+ {
+     bool readChunk(FILE* rf, char* dest, const char* compare, uint32 len)
+@@ -315,7 +368,6 @@
+                     return;
+                 }
+ 
+-                printf("Converting %s\n", modelFiles[i].c_str());
+                 if (!convertRawFile(modelFiles[i]))
+                 {
+                     printf("error converting %s\n", modelFiles[i].c_str());
+@@ -323,6 +375,8 @@
+                 }
+             });
+             success = modelsOk;
++            printf("Models: %u converted, %u skipped (already up to date)\n",
++                uint32(modelFiles.size()) - iModelsSkipped.load(), iModelsSkipped.load());
+         }
+ 
+         //cleanup:
+@@ -368,10 +422,14 @@
+         // write map tree file
+         std::stringstream mapfilename;
+         mapfilename << iDestDir << '/' << std::setfill('0') << std::setw(3) << mapId << ".vmtree";
+-        FILE* mapfile = fopen(mapfilename.str().c_str(), "wb");
++        std::string const mapFinalPath = mapfilename.str();
++        std::string const mapTempPath = mapFinalPath + ".tmp";
++        uint32 filesChanged = 0;
++        bool changed = false;
++        FILE* mapfile = fopen(mapTempPath.c_str(), "wb");
+         if (!mapfile)
+         {
+-            printf("Cannot open %s\n", mapfilename.str().c_str());
++            printf("Cannot open %s\n", mapTempPath.c_str());
+             return false;
+         }
+ 
+@@ -393,6 +451,16 @@
+         }
+ 
+         fclose(mapfile);
++        if (success)
++        {
++            success = FinalizeOutput(mapTempPath, mapFinalPath, changed);
++            filesChanged += changed ? 1 : 0;
++        }
++        else
++        {
++            std::error_code ec;
++            std::filesystem::remove(mapTempPath, ec);
++        }
+ 
+         // <====
+ 
+@@ -414,7 +482,9 @@
+             uint32 x, y;
+             StaticMapTree::unpackTileID(tile->first, x, y);
+             tilefilename << std::setw(2) << x << '_' << std::setw(2) << y << ".vmtile";
+-            if (FILE* tilefile = fopen(tilefilename.str().c_str(), "wb"))
++            std::string const tileFinalPath = tilefilename.str();
++            std::string const tileTempPath = tileFinalPath + ".tmp";
++            if (FILE* tilefile = fopen(tileTempPath.c_str(), "wb"))
+             {
+                 // file header
+                 if (success && fwrite(VMAP_MAGIC, 1, 8, tilefile) != 8) { success = false; }
+@@ -434,10 +504,20 @@
+                     if (success && fwrite(&nIdx->second, sizeof(uint32), 1, tilefile) != 1) { success = false; }
+                 }
+                 fclose(tilefile);
++                if (success)
++                {
++                    success = FinalizeOutput(tileTempPath, tileFinalPath, changed);
++                    filesChanged += changed ? 1 : 0;
++                }
++                else
++                {
++                    std::error_code ec;
++                    std::filesystem::remove(tileTempPath, ec);
++                }
+                 ++tilesWritten;
+             }
+         }
+-        printf("Map %u finished: %u tile files written in %lld s\n", mapId, tilesWritten,
++        printf("Map %u finished: %u tile files written (%u files new or changed) in %lld s\n", mapId, tilesWritten, filesChanged,
+             (long long)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count());
+         fflush(stdout);
+         return success;
+@@ -602,6 +682,26 @@
+         }
+         filename.append(pModelFilename);
+ 
++        std::string const outputPath = iDestDir + "/" + pModelFilename + ".vmo";
++
++        // the converted model only depends on the raw model: keep it when it is newer
++        if (!iForce)
++        {
++            std::error_code ec;
++            auto const rawTime = std::filesystem::last_write_time(filename, ec);
++            if (!ec)
++            {
++                auto const outputTime = std::filesystem::last_write_time(outputPath, ec);
++                if (!ec && outputTime >= rawTime)
++                {
++                    ++iModelsSkipped;
++                    return true;
++                }
++            }
++        }
++
++        printf("Converting %s\n", pModelFilename.c_str());
++
+         WorldModel_Raw raw_model;
+         if (!raw_model.Read(filename.c_str()))
+         {
+@@ -627,7 +727,18 @@
+             model.setGroupModels(groupsArray);
+         }
+ 
+-        success = model.writeFile(iDestDir + "/" + pModelFilename + ".vmo");
++        std::string const tempPath = outputPath + ".tmp";
++        success = model.writeFile(tempPath);
++        if (success)
++        {
++            bool changed = false;
++            success = FinalizeOutput(tempPath, outputPath, changed);
++        }
++        else
++        {
++            std::error_code ec;
++            std::filesystem::remove(tempPath, ec);
++        }
+         //std::cout << "readRawFile2: '" << pModelFilename << "' tris: " << nElements << " nodes: " << nNodes << std::endl;
+         return success;
+     }
+--- a/src/tools/vmap4_assembler/VMapAssembler.cpp
++++ b/src/tools/vmap4_assembler/VMapAssembler.cpp
+@@ -30,6 +30,7 @@
+     std::string src = "Buildings";
+     std::string dest = "vmaps";
+     unsigned int threads = std::thread::hardware_concurrency();
++    bool force = false;
+ 
+     // [--threads <N>] [<raw data dir> [<vmap dest dir>]]
+     std::vector<std::string> positional;
+@@ -45,14 +46,17 @@
+             }
+             threads = static_cast<unsigned int>(std::max(0, atoi(argv[++i])));
+         }
++        else if (strcmp(argv[i], "--force") == 0)
++            force = true;
+         else
+             positional.emplace_back(argv[i]);
+     }
+ 
+     if (badArguments || positional.size() > 2)
+     {
+-        std::cout << "usage: " << argv[0] << " [--threads <N>] <raw data dir> <vmap dest dir>" << std::endl;
++        std::cout << "usage: " << argv[0] << " [--threads <N>] [--force] <raw data dir> <vmap dest dir>" << std::endl;
+         std::cout << "  --threads <N> : number of worker threads (default: number of hardware threads)" << std::endl;
++        std::cout << "  --force       : convert every model again, even if its .vmo is newer than the raw model" << std::endl;
+         return 1;
+     }
+ 
+@@ -67,6 +71,7 @@
+ 
+     VMAP::TileAssembler* ta = new VMAP::TileAssembler(src, dest);
+     ta->SetThreads(threads);
++    ta->SetForce(force);
+ 
+     if (!ta->convertWorld2())
+     {
+--- a/src/tools/map_extractor/System.cpp
++++ b/src/tools/map_extractor/System.cpp
+@@ -20,7 +20,9 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <deque>
++#include <algorithm>
+ #include <filesystem>
++#include <fstream>
+ #include <set>
+ #include <unordered_map>
+ #include <cstring>
+@@ -96,6 +98,7 @@
+ 
+ // This option allow use float to int conversion
+ bool  CONF_allow_float_to_int   = true;
++bool  CONF_force                = false;    // -F: extract everything, ignore up-to-date maps
+ float CONF_float_to_int8_limit  = 2.0f;      // Max accuracy = val/256
+ float CONF_float_to_int16_limit = 2048.0f;   // Max accuracy = val/65536
+ float CONF_flat_height_delta_limit = 0.005f; // If max - min less this value - surface is flat
+@@ -194,6 +197,76 @@
+     return false;
+ }
+ 
++// ---- up to date check -------------------------------------------------------------------------
++// A map tile is only extracted again when one of the things it is made from is newer than it:
++// any opened archive (MPQ file or loose folder, recursively) or this program itself. The options
++// that change the content of the tiles are kept in a stamp file next to them.
++using FileTime = std::filesystem::file_time_type;
++
++static std::string g_programPath;
++
++static FileTime NewestFileTime(std::filesystem::path const& path)
++{
++    std::error_code ec;
++    FileTime newest = FileTime::min();
++    if (std::filesystem::is_directory(path, ec))
++    {
++        for (std::filesystem::recursive_directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec))
++        {
++            std::error_code fileEc;
++            if (!it->is_regular_file(fileEc))
++                continue;
++
++            FileTime const time = std::filesystem::last_write_time(it->path(), fileEc);
++            if (!fileEc && time > newest)
++                newest = time;
++        }
++    }
++    else
++    {
++        FileTime const time = std::filesystem::last_write_time(path, ec);
++        if (!ec)
++            newest = time;
++    }
++    return newest;
++}
++
++static FileTime ProgramWriteTime()
++{
++    std::error_code ec;
++    std::filesystem::path program;
++#if defined(__linux__)
++    program = std::filesystem::read_symlink("/proc/self/exe", ec);
++    if (ec)
++        program.clear();
++#endif
++    if (program.empty())
++        program = g_programPath;
++
++    FileTime time = std::filesystem::last_write_time(program, ec);
++    if (ec && !program.has_extension())
++    {
++        ec.clear();
++        time = std::filesystem::last_write_time(program.string() + ".exe", ec);
++    }
++    return ec ? FileTime::min() : time;
++}
++
++static FileTime NewestOpenArchiveTime()
++{
++    FileTime newest = FileTime::min();
++    for (MPQArchive* archive : gOpenArchives)
++    {
++        if (archive->path.empty())
++            continue;
++
++        FileTime const time = NewestFileTime(archive->path);
++        if (time > newest)
++            newest = time;
++    }
++    return newest;
++}
++
+ void Usage(char* prg)
+ {
+     printf(
+@@ -203,6 +276,7 @@
+         "-o set output path\n"\
+         "-e extract only MAP(1)/DBC(2)/Camera(4) - standard: all(7)\n"\
+         "-f height stored as int (less map size but lost some accuracy) 1 by default\n"\
++        "-F force the extraction of every map tile, even the ones that are already up to date\n"\
+         "Example: %s -f 0 -i \"c:\\games\\game\"", prg, prg);
+     exit(1);
+ }
+@@ -245,6 +319,9 @@
+                     Usage(arg[0]);
+                 }
+                 break;
++            case 'F':
++                CONF_force = true;
++                break;
+             case 'f':
+                 if (c + 1 < argc)                           // all ok
+                 {
+@@ -1030,6 +1107,37 @@
+     path += "/maps/";
+     CreateDir(path);
+ 
++    // tiles are kept when they are newer than all the inputs and were made with the same options
++    std::string const stampPath = path + ".extract_stamp";
++    std::string const stamp = Acore::StringFormat("version=1 floatToInt={} build={}", CONF_allow_float_to_int ? 1 : 0, build);
++    bool canSkipUpToDate = false;
++    FileTime inputsTime = FileTime::min();
++    if (CONF_force)
++    {
++        printf("Forced extraction (-F), every tile will be extracted\n");
++    }
++    else
++    {
++        std::string previousStamp;
++        {
++            std::ifstream stampFile(stampPath);
++            std::getline(stampFile, previousStamp);
++        }
++
++        if (previousStamp != stamp)
++        {
++            printf("No matching extraction stamp found, every tile will be extracted\n");
++        }
++        else
++        {
++            inputsTime = std::max(NewestOpenArchiveTime(), ProgramWriteTime());
++            canSkipUpToDate = true;
++        }
++    }
++    uint32 tilesExtracted = 0;
++    uint32 tilesSkipped = 0;
++    bool allTilesOk = true;
++
+     printf("Convert map files\n");
+     for (uint32 z = 0; z < map_count; ++z)
+     {
+@@ -1054,13 +1162,50 @@
+                     continue;
+                 mpqFileName = Acore::StringFormat(R"(World\Maps\{}\{}_{}_{}.adt)", map_ids[z].name, map_ids[z].name, x, y);
+                 outputFileName = Acore::StringFormat("{}/maps/{:03}{:02}{:02}.map", output_path, map_ids[z].id, y, x);
+-                ConvertADT(mpqFileName, outputFileName, y, x, build);
++
++                if (canSkipUpToDate)
++                {
++                    std::error_code ec;
++                    FileTime const outputTime = std::filesystem::last_write_time(outputFileName, ec);
++                    if (!ec && outputTime >= inputsTime)
++                    {
++                        ++tilesSkipped;
++                        continue;
++                    }
++                }
++
++                // written under a temporary name so an interrupted run can never leave a truncated tile
++                // that would look up to date the next time
++                std::string const tempFileName = outputFileName + ".tmp";
++                std::error_code ec;
++                if (ConvertADT(mpqFileName, tempFileName, y, x, build))
++                {
++                    std::filesystem::rename(tempFileName, outputFileName, ec);
++                    if (ec)
++                    {
++                        printf("Can't move '%s' to '%s': %s\n", tempFileName.c_str(), outputFileName.c_str(), ec.message().c_str());
++                        allTilesOk = false;
++                    }
++                    else
++                        ++tilesExtracted;
++                }
++                else
++                {
++                    std::filesystem::remove(tempFileName, ec);
++                }
+             }
+             // draw progress bar
+             printf("Processing........................%d%%\r", (100 * (y + 1)) / WDT_MAP_SIZE);
+         }
+     }
+     printf("\n");
++    printf("Map tiles: %u extracted, %u skipped (up to date)\n", tilesExtracted, tilesSkipped);
++
++    if (allTilesOk)
++    {
++        std::ofstream stampFile(stampPath, std::ios::trunc);
++        stampFile << stamp << '\n';
++    }
+ }
+ 
+ bool ExtractFile( char const* mpq_name, std::string const& filename )
+@@ -1230,6 +1375,7 @@
+     printf("Map & DBC Extractor\n");
+     printf("===================\n\n");
+ 
++    g_programPath = arg[0];
+     HandleArgs(argc, arg);
+ 
+     int FirstLocale = -1;
+--- a/src/tools/map_extractor/mpq_libmpq.cpp
++++ b/src/tools/map_extractor/mpq_libmpq.cpp
+@@ -177,6 +177,7 @@
+ 
+ MPQArchive::MPQArchive(const char* filename)
+ {
++    path = filename;
+     {
+         std::error_code ec;
+         if (std::filesystem::is_directory(filename, ec))
+--- a/src/tools/map_extractor/mpq_libmpq04.h
++++ b/src/tools/map_extractor/mpq_libmpq04.h
+@@ -36,6 +36,7 @@
+ public:
+     mpq_archive_s* mpq_a = nullptr;
+     std::string looseDir;   // set when the "archive" is a plain folder instead of an MPQ file
++    std::string path;       // file or folder this archive was opened from
+ 
+     bool IsLoose() const { return !looseDir.empty(); }
+ 
+--- a/src/tools/mmaps_generator/MapBuilder.cpp
++++ b/src/tools/mmaps_generator/MapBuilder.cpp
+@@ -26,10 +26,118 @@
+ #include "ModelInstance.h"
+ #include "PathCommon.h"
+ #include "StringFormat.h"
++#include "VMapDefinitions.h"
+ #include "VMapMgr2.h"
++#include <cstring>
++#include <filesystem>
++#include <mutex>
++#include <optional>
++#include <unordered_map>
+ 
+ namespace MMAP
+ {
++    bool g_ignoreInputAge = false;
++
++namespace
++{
++    using FileTime = std::filesystem::file_time_type;
++
++    // newest write time of the file, nullopt when it does not exist
++    std::optional<FileTime> WriteTimeOf(std::filesystem::path const& path)
++    {
++        std::error_code ec;
++        FileTime const time = std::filesystem::last_write_time(path, ec);
++        if (ec)
++            return std::nullopt;
++        return time;
++    }
++
++    FileTime ProgramWriteTime()
++    {
++        static FileTime const time = []()
++        {
++            std::error_code ec;
++            FileTime const programTime = std::filesystem::last_write_time(boost::dll::program_location().string(), ec);
++            return ec ? FileTime::min() : programTime;
++        }();
++        return time;
++    }
++
++    // write times of the converted models (.vmo), looked up once and shared by all the tile builders
++    std::optional<FileTime> ModelWriteTime(std::string const& vmapsPath, std::string const& modelName)
++    {
++        static std::mutex mutex;
++        static std::unordered_map<std::string, std::optional<FileTime>> cache;
++
++        std::string const path = vmapsPath + "/" + modelName + ".vmo";
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            auto const cached = cache.find(path);
++            if (cached != cache.end())
++                return cached->second;
++        }
++
++        std::optional<FileTime> const time = WriteTimeOf(path);
++        std::lock_guard<std::mutex> lock(mutex);
++        cache.emplace(path, time);
++        return time;
++    }
++
++    // true when something this tile is built from is newer than the tile itself
++    bool IsAnyInputNewerThan(FileTime tileTime, std::string const& mapsPath, std::string const& vmapsPath, uint32 mapID, uint32 tileX, uint32 tileY)
++    {
++        auto isNewer = [tileTime](std::optional<FileTime> const& time) { return time && *time > tileTime; };
++
++        // built by an older version of this tool
++        if (ProgramWriteTime() > tileTime)
++            return true;
++
++        // the terrain of the tile and of its 4 neighbours (they are used to join the borders)
++        static int const offsets[5][2] = { {0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
++        for (auto const& offset : offsets)
++        {
++            int const x = int(tileX) + offset[0];
++            int const y = int(tileY) + offset[1];
++            if (x < 0 || y < 0)
++                continue;
++
++            if (isNewer(WriteTimeOf(Acore::StringFormat("{}/{:03}{:02}{:02}.map", mapsPath, mapID, y, x))))
++                return true;
++        }
++
++        // the models: map tree, tile with the placements and the model files they use
++        if (isNewer(WriteTimeOf(vmapsPath + "/" + VMAP::VMapMgr2::getMapFileName(mapID))))
++            return true;
++
++        // same argument order as TerrainBuilder::loadVMap
++        std::string const vmtilePath = vmapsPath + "/" + VMAP::StaticMapTree::getTileFileName(mapID, tileY, tileX);
++        if (isNewer(WriteTimeOf(vmtilePath)))
++            return true;
++
++        FILE* vmtile = fopen(vmtilePath.c_str(), "rb");
++        if (!vmtile)
++            return false;
++
++        bool newer = false;
++        char magic[8];
++        uint32 spawnCount = 0;
++        if (fread(magic, 1, 8, vmtile) == 8 && memcmp(magic, VMAP::VMAP_MAGIC, 8) == 0 && fread(&spawnCount, sizeof(uint32), 1, vmtile) == 1)
++        {
++            for (uint32 i = 0; i < spawnCount && !newer; ++i)
++            {
++                VMAP::ModelSpawn spawn;
++                uint32 nodeIndex;
++                if (!VMAP::ModelSpawn::readFromFile(vmtile, spawn) || fread(&nodeIndex, sizeof(uint32), 1, vmtile) != 1)
++                    break;
++
++                newer = isNewer(ModelWriteTime(vmapsPath, spawn.name));
++            }
++        }
++        fclose(vmtile);
++        return newer;
++    }
++}
++
+     TileBuilder::TileBuilder(MapBuilder* mapBuilder, bool skipLiquid, bool debugOutput) :
+             m_debugOutput(debugOutput),
+             m_mapBuilder(mapBuilder),
+@@ -1057,7 +1165,19 @@
+             return false;
+ 
+         const auto desiredRecastConfig = m_mapBuilder->getConfig().GetConfigForTile(mapID, tileX, tileY).toMMAPTileRecastConfig();
+-        return header.recastConfig == desiredRecastConfig;
++        if (header.recastConfig != desiredRecastConfig)
++            return false;
++
++        // same settings, but the tile is only up to date when the data it is made from did not change after it
++        if (g_ignoreInputAge)
++            return true;
++
++        std::optional<FileTime> const tileTime = WriteTimeOf(fileName);
++        if (!tileTime)
++            return false;
++
++        Config const& config = m_mapBuilder->getConfig();
++        return !IsAnyInputNewerThan(*tileTime, config.MapsPath(), config.VMapsPath(), mapID, tileX, tileY);
+     }
+ 
+     rcConfig MapBuilder::getRecastConfig(const ResolvedMeshConfig &cfg, float bmin[3], float bmax[3]) const
+--- a/src/tools/mmaps_generator/MapBuilder.h
++++ b/src/tools/mmaps_generator/MapBuilder.h
+@@ -36,6 +36,9 @@
+ 
+ namespace MMAP
+ {
++    // --force: build tiles again even when they are newer than all the data they are made from
++    extern bool g_ignoreInputAge;
++
+     struct MapTiles
+     {
+         MapTiles() : m_mapId(uint32(-1)) {}
+--- a/src/tools/mmaps_generator/PathGenerator.cpp
++++ b/src/tools/mmaps_generator/PathGenerator.cpp
+@@ -120,6 +120,11 @@
+         {
+             silent = true;
+         }
++        else if (strcmp(argv[i], "--force") == 0)
++        {
++            // build every tile again, even the ones that are newer than the maps and vmaps they use
++            MMAP::g_ignoreInputAge = true;
++        }
+         else if (strcmp(argv[i], "--offMeshInput") == 0)
+         {
+             param = argv[++i];

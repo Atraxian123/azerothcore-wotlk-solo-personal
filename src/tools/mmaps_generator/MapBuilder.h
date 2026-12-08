@@ -36,6 +36,9 @@ using namespace VMAP;
 
 namespace MMAP
 {
+    // --force: build tiles again even when they are newer than all the data they are made from
+    extern bool g_ignoreInputAge;
+
     struct MapTiles
     {
         MapTiles() : m_mapId(uint32(-1)) {}

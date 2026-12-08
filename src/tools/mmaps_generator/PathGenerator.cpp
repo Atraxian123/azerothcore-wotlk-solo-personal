@@ -120,6 +120,11 @@ bool handleArgs(int argc, char** argv,
         {
             silent = true;
         }
+        else if (strcmp(argv[i], "--force") == 0)
+        {
+            // build every tile again, even the ones that are newer than the maps and vmaps they use
+            MMAP::g_ignoreInputAge = true;
+        }
         else if (strcmp(argv[i], "--offMeshInput") == 0)
         {
             param = argv[++i];

@@ -177,6 +177,7 @@ void CollectPatchArchives(std::string const& dir, std::string const& prefix, std
 
 MPQArchive::MPQArchive(const char* filename)
 {
+    path = filename;
     {
         std::error_code ec;
         if (std::filesystem::is_directory(filename, ec))

@@ -20,8 +20,11 @@
 
 #include <G3D/Matrix3.h>
 #include <G3D/Vector3.h>
+#include <atomic>
 #include <map>
+#include <memory>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -101,12 +104,26 @@ namespace VMAP
         MapData mapData;
         std::set<std::string> spawnedModelFiles;
         // vertices of every M2 model already read for the bound calculation, so each model file is
-        // parsed once instead of once per placement
-        std::unordered_map<std::string, std::vector<G3D::Vector3>> iM2VertexCache;
+        // parsed once instead of once per placement. A null entry marks a model that failed to load.
+        // The cache can be used from several threads at once.
+        std::unordered_map<std::string, std::shared_ptr<std::vector<G3D::Vector3> const>> iM2VertexCache;
+        mutable std::shared_mutex iM2VertexCacheMutex;
+        uint32 iThreads{1};
+        bool iForce{false};
+        std::atomic<uint32> iModelsSkipped{0};
+
+        std::shared_ptr<std::vector<G3D::Vector3> const> GetM2Vertices(std::string const& name);
+        bool ExportMap(uint32 mapId, MapSpawns* spawns, std::vector<ModelSpawn*> const& mapSpawns);
 
     public:
         TileAssembler(const std::string& pSrcDirName, const std::string& pDestDirName);
         virtual ~TileAssembler();
+
+        // number of worker threads used by convertWorld2 (at least 1)
+        void SetThreads(uint32 threads) { iThreads = threads ? threads : 1; }
+
+        // when set, model files are converted again even if their .vmo is newer than the raw model
+        void SetForce(bool force) { iForce = force; }
 
         bool convertWorld2();
         bool readMapSpawns();

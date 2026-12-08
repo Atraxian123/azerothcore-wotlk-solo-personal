@@ -26,10 +26,118 @@
 #include "ModelInstance.h"
 #include "PathCommon.h"
 #include "StringFormat.h"
+#include "VMapDefinitions.h"
 #include "VMapMgr2.h"
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
 
 namespace MMAP
 {
+    bool g_ignoreInputAge = false;
+
+namespace
+{
+    using FileTime = std::filesystem::file_time_type;
+
+    // newest write time of the file, nullopt when it does not exist
+    std::optional<FileTime> WriteTimeOf(std::filesystem::path const& path)
+    {
+        std::error_code ec;
+        FileTime const time = std::filesystem::last_write_time(path, ec);
+        if (ec)
+            return std::nullopt;
+        return time;
+    }
+
+    FileTime ProgramWriteTime()
+    {
+        static FileTime const time = []()
+        {
+            std::error_code ec;
+            FileTime const programTime = std::filesystem::last_write_time(boost::dll::program_location().string(), ec);
+            return ec ? FileTime::min() : programTime;
+        }();
+        return time;
+    }
+
+    // write times of the converted models (.vmo), looked up once and shared by all the tile builders
+    std::optional<FileTime> ModelWriteTime(std::string const& vmapsPath, std::string const& modelName)
+    {
+        static std::mutex mutex;
+        static std::unordered_map<std::string, std::optional<FileTime>> cache;
+
+        std::string const path = vmapsPath + "/" + modelName + ".vmo";
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto const cached = cache.find(path);
+            if (cached != cache.end())
+                return cached->second;
+        }
+
+        std::optional<FileTime> const time = WriteTimeOf(path);
+        std::lock_guard<std::mutex> lock(mutex);
+        cache.emplace(path, time);
+        return time;
+    }
+
+    // true when something this tile is built from is newer than the tile itself
+    bool IsAnyInputNewerThan(FileTime tileTime, std::string const& mapsPath, std::string const& vmapsPath, uint32 mapID, uint32 tileX, uint32 tileY)
+    {
+        auto isNewer = [tileTime](std::optional<FileTime> const& time) { return time && *time > tileTime; };
+
+        // built by an older version of this tool
+        if (ProgramWriteTime() > tileTime)
+            return true;
+
+        // the terrain of the tile and of its 4 neighbours (they are used to join the borders)
+        static int const offsets[5][2] = { {0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
+        for (auto const& offset : offsets)
+        {
+            int const x = int(tileX) + offset[0];
+            int const y = int(tileY) + offset[1];
+            if (x < 0 || y < 0)
+                continue;
+
+            if (isNewer(WriteTimeOf(Acore::StringFormat("{}/{:03}{:02}{:02}.map", mapsPath, mapID, y, x))))
+                return true;
+        }
+
+        // the models: map tree, tile with the placements and the model files they use
+        if (isNewer(WriteTimeOf(vmapsPath + "/" + VMAP::VMapMgr2::getMapFileName(mapID))))
+            return true;
+
+        // same argument order as TerrainBuilder::loadVMap
+        std::string const vmtilePath = vmapsPath + "/" + VMAP::StaticMapTree::getTileFileName(mapID, tileY, tileX);
+        if (isNewer(WriteTimeOf(vmtilePath)))
+            return true;
+
+        FILE* vmtile = fopen(vmtilePath.c_str(), "rb");
+        if (!vmtile)
+            return false;
+
+        bool newer = false;
+        char magic[8];
+        uint32 spawnCount = 0;
+        if (fread(magic, 1, 8, vmtile) == 8 && memcmp(magic, VMAP::VMAP_MAGIC, 8) == 0 && fread(&spawnCount, sizeof(uint32), 1, vmtile) == 1)
+        {
+            for (uint32 i = 0; i < spawnCount && !newer; ++i)
+            {
+                VMAP::ModelSpawn spawn;
+                uint32 nodeIndex;
+                if (!VMAP::ModelSpawn::readFromFile(vmtile, spawn) || fread(&nodeIndex, sizeof(uint32), 1, vmtile) != 1)
+                    break;
+
+                newer = isNewer(ModelWriteTime(vmapsPath, spawn.name));
+            }
+        }
+        fclose(vmtile);
+        return newer;
+    }
+}
+
     TileBuilder::TileBuilder(MapBuilder* mapBuilder, bool skipLiquid, bool debugOutput) :
             m_debugOutput(debugOutput),
             m_mapBuilder(mapBuilder),
@@ -1057,7 +1165,19 @@ namespace MMAP
             return false;
 
         const auto desiredRecastConfig = m_mapBuilder->getConfig().GetConfigForTile(mapID, tileX, tileY).toMMAPTileRecastConfig();
-        return header.recastConfig == desiredRecastConfig;
+        if (header.recastConfig != desiredRecastConfig)
+            return false;
+
+        // same settings, but the tile is only up to date when the data it is made from did not change after it
+        if (g_ignoreInputAge)
+            return true;
+
+        std::optional<FileTime> const tileTime = WriteTimeOf(fileName);
+        if (!tileTime)
+            return false;
+
+        Config const& config = m_mapBuilder->getConfig();
+        return !IsAnyInputNewerThan(*tileTime, config.MapsPath(), config.VMapsPath(), mapID, tileX, tileY);
     }
 
     rcConfig MapBuilder::getRecastConfig(const ResolvedMeshConfig &cfg, float bmin[3], float bmax[3]) const

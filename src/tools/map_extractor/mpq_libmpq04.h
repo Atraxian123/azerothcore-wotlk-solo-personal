@@ -36,6 +36,7 @@ class MPQArchive
 public:
     mpq_archive_s* mpq_a = nullptr;
     std::string looseDir;   // set when the "archive" is a plain folder instead of an MPQ file
+    std::string path;       // file or folder this archive was opened from
 
     bool IsLoose() const { return !looseDir.empty(); }
 

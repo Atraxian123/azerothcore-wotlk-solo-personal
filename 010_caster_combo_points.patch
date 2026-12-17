@@ -1,0 +1,83 @@
+diff -ru orig_src/server/game/Entities/Player/Player.cpp src/src/server/game/Entities/Player/Player.cpp
+--- orig_src/server/game/Entities/Player/Player.cpp	2026-12-17 09:59:56.120423199 +0000
++++ src/src/server/game/Entities/Player/Player.cpp	2026-12-17 09:59:56.201305114 +0000
+@@ -11697,6 +11697,10 @@
+ {
+     SetGuidValue(UNIT_FIELD_TARGET, guid);
+ 
++    // keep the client's combo point display attached to whatever we are targeting
++    if (UsesCasterBoundComboPoints() && GetComboPoints())
++        SendComboPoints();
++
+     if (NeedSendSpectatorData())
+         ArenaSpectator::SendCommand_GUID(FindMap(), GetGUID(), "TRG", guid);
+ }
+diff -ru orig_src/server/game/Entities/Unit/Unit.cpp src/src/server/game/Entities/Unit/Unit.cpp
+--- orig_src/server/game/Entities/Unit/Unit.cpp	2026-12-17 09:59:56.121300923 +0000
++++ src/src/server/game/Entities/Unit/Unit.cpp	2026-12-17 09:59:56.200258077 +0000
+@@ -13257,6 +13257,14 @@
+         return;
+     }
+ 
++    // Caster-bound combo points: accumulate on the player, never reset by changing target
++    if (UsesCasterBoundComboPoints())
++    {
++        m_comboPoints = std::max<int8>(std::min<int8>(m_comboPoints + count, 5), 0);
++        SendComboPoints();
++        return;
++    }
++
+     if (target && target != m_comboTarget)
+     {
+         if (m_comboTarget)
+@@ -13278,6 +13286,21 @@
+ 
+ void Unit::ClearComboPoints()
+ {
++    if (UsesCasterBoundComboPoints())
++    {
++        if (!m_comboPoints)
++        {
++            return;
++        }
++
++        // remove Premed-like effects
++        RemoveAurasByType(SPELL_AURA_RETAIN_COMBO_POINTS);
++
++        m_comboPoints = 0;
++        SendComboPoints();
++        return;
++    }
++
+     if (!m_comboTarget)
+     {
+         return;
+@@ -13300,7 +13323,11 @@
+         return;
+     }
+ 
+-    PackedGuid const packGUID = m_comboTarget ? m_comboTarget->GetPackGUID() : PackedGuid();
++    // The client only shows combo points for the unit named in the packet, so for caster-bound
++    // points we always report the currently selected target.
++    PackedGuid const packGUID = UsesCasterBoundComboPoints()
++        ? (m_comboPoints ? PackedGuid(GetTarget()) : PackedGuid())
++        : (m_comboTarget ? m_comboTarget->GetPackGUID() : PackedGuid());
+     if (Player* playerMe = ToPlayer())
+     {
+         WorldPacket data(SMSG_UPDATE_COMBO_POINTS, packGUID.size() + 1);
+diff -ru orig_src/server/game/Entities/Unit/Unit.h src/src/server/game/Entities/Unit/Unit.h
+--- orig_src/server/game/Entities/Unit/Unit.h	2026-12-17 09:59:56.121472952 +0000
++++ src/src/server/game/Entities/Unit/Unit.h	2026-12-17 10:11:28.593887155 +0000
+@@ -1011,8 +1011,10 @@
+     void AddExtraAttacks(uint32 count);
+ 
+     // Combot points system
+-    [[nodiscard]] uint8 GetComboPoints(Unit const* who = nullptr) const { return (who && m_comboTarget != who) ? 0 : m_comboPoints; }
+-    [[nodiscard]] uint8 GetComboPoints(ObjectGuid const& guid) const { return (m_comboTarget && m_comboTarget->GetGUID() == guid) ? m_comboPoints : 0; }
++    // Players (all classes) and hunter pets keep their combo points on themselves instead of on a target
++    [[nodiscard]] bool UsesCasterBoundComboPoints() const { return IsPlayer() || IsHunterPet(); }
++    [[nodiscard]] uint8 GetComboPoints(Unit const* who = nullptr) const { return (who && !UsesCasterBoundComboPoints() && m_comboTarget != who) ? 0 : m_comboPoints; }
++    [[nodiscard]] uint8 GetComboPoints(ObjectGuid const& guid) const { return (UsesCasterBoundComboPoints() || (m_comboTarget && m_comboTarget->GetGUID() == guid)) ? m_comboPoints : 0; }
+     [[nodiscard]] Unit* GetComboTarget() const { return m_comboTarget; }
+     [[nodiscard]] ObjectGuid const GetComboTargetGUID() const { return m_comboTarget ? m_comboTarget->GetGUID() : ObjectGuid::Empty; }
+ 

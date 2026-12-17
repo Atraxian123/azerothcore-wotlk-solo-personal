@@ -11697,6 +11697,10 @@ void Player::SetSelection(ObjectGuid guid)
 {
     SetGuidValue(UNIT_FIELD_TARGET, guid);
 
+    // keep the client's combo point display attached to whatever we are targeting
+    if (UsesCasterBoundComboPoints() && GetComboPoints())
+        SendComboPoints();
+
     if (NeedSendSpectatorData())
         ArenaSpectator::SendCommand_GUID(FindMap(), GetGUID(), "TRG", guid);
 }

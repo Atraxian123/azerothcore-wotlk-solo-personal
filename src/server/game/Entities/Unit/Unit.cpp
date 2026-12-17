@@ -13257,6 +13257,14 @@ void Unit::AddComboPoints(Unit* target, int8 count)
         return;
     }
 
+    // Caster-bound combo points: accumulate on the player, never reset by changing target
+    if (UsesCasterBoundComboPoints())
+    {
+        m_comboPoints = std::max<int8>(std::min<int8>(m_comboPoints + count, 5), 0);
+        SendComboPoints();
+        return;
+    }
+
     if (target && target != m_comboTarget)
     {
         if (m_comboTarget)
@@ -13278,6 +13286,21 @@ void Unit::AddComboPoints(Unit* target, int8 count)
 
 void Unit::ClearComboPoints()
 {
+    if (UsesCasterBoundComboPoints())
+    {
+        if (!m_comboPoints)
+        {
+            return;
+        }
+
+        // remove Premed-like effects
+        RemoveAurasByType(SPELL_AURA_RETAIN_COMBO_POINTS);
+
+        m_comboPoints = 0;
+        SendComboPoints();
+        return;
+    }
+
     if (!m_comboTarget)
     {
         return;
@@ -13300,7 +13323,11 @@ void Unit::SendComboPoints()
         return;
     }
 
-    PackedGuid const packGUID = m_comboTarget ? m_comboTarget->GetPackGUID() : PackedGuid();
+    // The client only shows combo points for the unit named in the packet, so for caster-bound
+    // points we always report the currently selected target.
+    PackedGuid const packGUID = UsesCasterBoundComboPoints()
+        ? (m_comboPoints ? PackedGuid(GetTarget()) : PackedGuid())
+        : (m_comboTarget ? m_comboTarget->GetPackGUID() : PackedGuid());
     if (Player* playerMe = ToPlayer())
     {
         WorldPacket data(SMSG_UPDATE_COMBO_POINTS, packGUID.size() + 1);

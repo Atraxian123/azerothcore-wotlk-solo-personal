@@ -1011,8 +1011,10 @@ public:
     void AddExtraAttacks(uint32 count);
 
     // Combot points system
-    [[nodiscard]] uint8 GetComboPoints(Unit const* who = nullptr) const { return (who && m_comboTarget != who) ? 0 : m_comboPoints; }
-    [[nodiscard]] uint8 GetComboPoints(ObjectGuid const& guid) const { return (m_comboTarget && m_comboTarget->GetGUID() == guid) ? m_comboPoints : 0; }
+    // Players (all classes) and hunter pets keep their combo points on themselves instead of on a target
+    [[nodiscard]] bool UsesCasterBoundComboPoints() const { return IsPlayer() || IsHunterPet(); }
+    [[nodiscard]] uint8 GetComboPoints(Unit const* who = nullptr) const { return (who && !UsesCasterBoundComboPoints() && m_comboTarget != who) ? 0 : m_comboPoints; }
+    [[nodiscard]] uint8 GetComboPoints(ObjectGuid const& guid) const { return (UsesCasterBoundComboPoints() || (m_comboTarget && m_comboTarget->GetGUID() == guid)) ? m_comboPoints : 0; }
     [[nodiscard]] Unit* GetComboTarget() const { return m_comboTarget; }
     [[nodiscard]] ObjectGuid const GetComboTargetGUID() const { return m_comboTarget ? m_comboTarget->GetGUID() : ObjectGuid::Empty; }
 

@@ -8424,11 +8424,9 @@ void Spell::DoAllEffectOnLaunchTarget(TargetInfo& targetInfo, float* multiplier)
                     }
                 }
             }
-
             if (m_applyMultiplierMask & (1 << i))
             {
-
-//IVAAN BATTAGLIA dimezzamento danno dopo 5 bersagli catena
+                //IVAAN BATTAGLIA dimezzamento danno dopo 5 bersagli catena
                 constexpr uint8 CHAIN_HALVE_AFTER_TARGET = 5;
 
                 float chainMult = m_damageMultipliers[i];
@@ -8436,19 +8434,22 @@ void Spell::DoAllEffectOnLaunchTarget(TargetInfo& targetInfo, float* multiplier)
                 // custom: from the 6th target onward, halve the chain multiplier
                 if (m_spellInfo->HasAttribute(SPELL_ATTR0_CU2_CHAIN_HALVE_AFTER_FIFTH)
                     && m_chainHitCount[i] >= CHAIN_HALVE_AFTER_TARGET)
-                    chainMult *= 0.5f;				
-//FINE			
-				targetInfo.chainMultiplier[i] = m_damageMultipliers[i]; //IVAN BATTAGLIA DoT chain reduction
-                m_damage = int32(m_damage * m_damageMultipliers[i]);
-//IVAN BATTAGLIA aggiungo caso di moltiplicatore singolo per il chain				
-                //m_damageMultipliers[i] *= multiplier[i];
-				if (m_spellInfo->HasAttribute(SPELL_ATTR0_CU2_FLAT_CHAIN_MULTIPLIER))
-					m_damageMultipliers[i] = multiplier[i];
-				else
-					m_damageMultipliers[i] *= multiplier[i];				
-			//FINE
+                    chainMult *= 0.5f;
+                //FINE
+
+                targetInfo.chainMultiplier[i] = chainMult; // FIXED: DoT/HoT also gets the halved value
+                m_damage = int32(m_damage * chainMult);    // FIXED: use the halved value
+                ++m_chainHitCount[i];                      // FIXED: count this target
+
+                //IVAN BATTAGLIA aggiungo caso di moltiplicatore singolo per il chain
+                if (m_spellInfo->HasAttribute(SPELL_ATTR0_CU2_FLAT_CHAIN_MULTIPLIER))
+                    m_damageMultipliers[i] = multiplier[i];
+                else
+                    m_damageMultipliers[i] *= multiplier[i];
+                //FINE
             }
-//IVAN BATTAGLIA 20% damage bonus from the back
+
+            //IVAN BATTAGLIA 20% damage bonus from the back
             // custom: +20% damage when the caster is behind the target
             if (m_damage > 0 && unit != m_caster
                 && m_spellInfo->HasAttribute(SPELL_ATTR0_CU2_BEHIND_TARGET_BONUS_DAMAGE)
@@ -8457,13 +8458,12 @@ void Spell::DoAllEffectOnLaunchTarget(TargetInfo& targetInfo, float* multiplier)
                 constexpr float BEHIND_DAMAGE_BONUS = 1.2f;
                 m_damage = int32(m_damage * BEHIND_DAMAGE_BONUS);
             }
-//FINE			
+            //FINE
+
             targetInfo.damage += m_damage;
             targetInfo.damageBeforeTakenMods += m_damageBeforeTakenMods;
         }
-
     }
-
     // xinef: totem's inherit owner crit chance and dancing rune weapon
     Unit* caster = m_caster;
     if (m_caster->IsTotem() || m_caster->GetEntry() == 27893)

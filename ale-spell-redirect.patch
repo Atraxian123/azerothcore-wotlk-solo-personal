@@ -1,0 +1,182 @@
+diff --git a/modules/mod-ale/src/ALESpellRedirect.cpp b/modules/mod-ale/src/ALESpellRedirect.cpp
+new file mode 100644
+index 0000000..ad4de12
+--- /dev/null
++++ b/modules/mod-ale/src/ALESpellRedirect.cpp
+@@ -0,0 +1,74 @@
++//ATRAXIAN Redirect Spell Logic
++#include "ALESpellRedirect.h"
++#include "MiscScript.h"
++#include "Opcodes.h"
++#include "Player.h"
++#include "SharedDefines.h"
++#include "WorldPacket.h"
++#include <mutex>
++#include <shared_mutex>
++#include <unordered_map>
++#include <vector>
++
++namespace
++{
++    struct Entry
++    {
++        uint32 replacement;
++        uint32 aura;
++    };
++
++    // Casts are handled on map threads while Lua may be reloading
++    std::shared_mutex redirectLock;
++    std::unordered_map<uint32, std::vector<Entry>> redirects;
++}
++
++void ALESpellRedirect::Add(uint32 original, uint32 replacement, uint32 auraId)
++{
++    std::unique_lock<std::shared_mutex> guard(redirectLock);
++    redirects[original].push_back({ replacement, auraId });
++}
++
++void ALESpellRedirect::Clear()
++{
++    std::unique_lock<std::shared_mutex> guard(redirectLock);
++    redirects.clear();
++}
++
++class ALESpellRedirectScript : public MiscScript
++{
++public:
++    ALESpellRedirectScript() : MiscScript("ALESpellRedirectScript", { MISCHOOK_VALIDATE_SPELL_AT_CAST_SPELL }) { }
++
++    // Runs after the core has checked that the player knows the original spell
++    void ValidateSpellAtCastSpell(Player* player, uint32& /*oldSpellId*/, uint32& spellId, uint8& castCount, uint8& /*castFlags*/) override
++    {
++        std::shared_lock<std::shared_mutex> guard(redirectLock);
++
++        auto itr = redirects.find(spellId);
++        if (itr == redirects.end())
++            return;
++
++        for (Entry const& entry : itr->second)
++        {
++            if (!player->HasAura(entry.aura))
++                continue;
++
++            // Silently close the client's pending request for the original spell
++            WorldPacket data(SMSG_CAST_FAILED, 1 + 4 + 1);
++            data << uint8(castCount);
++            data << uint32(spellId);
++            data << uint8(SPELL_FAILED_DONT_REPORT);
++            player->SendDirectMessage(&data);
++
++            spellId = entry.replacement;
++            castCount = 0;
++            return;
++        }
++    }
++};
++
++void AddSC_ALESpellRedirect()
++{
++    new ALESpellRedirectScript();
++}
+diff --git a/modules/mod-ale/src/ALESpellRedirect.h b/modules/mod-ale/src/ALESpellRedirect.h
+new file mode 100644
+index 0000000..20ec5d3
+--- /dev/null
++++ b/modules/mod-ale/src/ALESpellRedirect.h
+@@ -0,0 +1,16 @@
++//ATRAXIAN Redirect Spell Logic
++#ifndef ALE_SPELL_REDIRECT_H
++#define ALE_SPELL_REDIRECT_H
++
++#include "Define.h"
++
++// Spell redirects filled from Lua: while a player has auraId, casting original casts replacement
++namespace ALESpellRedirect
++{
++    void Add(uint32 original, uint32 replacement, uint32 auraId);
++    void Clear();
++}
++
++void AddSC_ALESpellRedirect();
++
++#endif
+diff --git a/modules/mod-ale/src/ALE_loader.cpp b/modules/mod-ale/src/ALE_loader.cpp
+index 38535ba..8d88a30 100644
+--- a/modules/mod-ale/src/ALE_loader.cpp
++++ b/modules/mod-ale/src/ALE_loader.cpp
+@@ -17,9 +17,13 @@
+ 
+ // From SC
+ void AddSC_ALE();
++//ATRAXIAN Redirect Spell Logic
++void AddSC_ALESpellRedirect();
+ 
+ // Add all
+ void Addmod_aleScripts()
+ {
+     AddSC_ALE();
++    //ATRAXIAN Redirect Spell Logic
++    AddSC_ALESpellRedirect();
+ }
+diff --git a/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp b/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp
+index 960f342..3c19df1 100644
+--- a/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp
++++ b/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp
+@@ -53,6 +53,9 @@ extern "C"
+ luaL_Reg GlobalMethods[] =
+ {
+     // Hooks
++    //ATRAXIAN Redirect Spell Logic
++    { "AddSpellRedirect", &LuaGlobalFunctions::AddSpellRedirect },
++    { "ClearSpellRedirects", &LuaGlobalFunctions::ClearSpellRedirects },
+     { "RegisterPacketEvent", &LuaGlobalFunctions::RegisterPacketEvent },
+     { "RegisterServerEvent", &LuaGlobalFunctions::RegisterServerEvent },
+     { "RegisterPlayerEvent", &LuaGlobalFunctions::RegisterPlayerEvent },
+diff --git a/modules/mod-ale/src/LuaEngine/methods/GlobalMethods.h b/modules/mod-ale/src/LuaEngine/methods/GlobalMethods.h
+index cebb7bc..5123dd8 100644
+--- a/modules/mod-ale/src/LuaEngine/methods/GlobalMethods.h
++++ b/modules/mod-ale/src/LuaEngine/methods/GlobalMethods.h
+@@ -7,6 +7,8 @@
+ #ifndef GLOBALMETHODS_H
+ #define GLOBALMETHODS_H
+ 
++//ATRAXIAN Redirect Spell Logic
++#include "ALESpellRedirect.h"
+ #include "BindingMap.h"
+ #include "ALEDBCRegistry.h"
+ 
+@@ -908,6 +910,34 @@ namespace LuaGlobalFunctions
+         return RegisterEventHelper(L, Hooks::REGTYPE_BG);
+     }
+ 
++    //ATRAXIAN Redirect Spell Logic
++    /**
++     * While a player has the aura, casting the original spell casts the replacement.
++     */
++    int AddSpellRedirect(lua_State* L)
++    {
++        uint32 original = ALE::CHECKVAL<uint32>(L, 1);
++        uint32 replacement = ALE::CHECKVAL<uint32>(L, 2);
++        uint32 auraId = ALE::CHECKVAL<uint32>(L, 3);
++
++        if (!sSpellMgr->GetSpellInfo(original))
++            return luaL_argerror(L, 1, "unknown spell");
++        if (!sSpellMgr->GetSpellInfo(replacement))
++            return luaL_argerror(L, 2, "unknown spell");
++
++        ALESpellRedirect::Add(original, replacement, auraId);
++        return 0;
++    }
++
++    /**
++     * Removes all spell redirects.
++     */
++    int ClearSpellRedirects(lua_State* /*L*/)
++    {
++        ALESpellRedirect::Clear();
++        return 0;
++    }
++
+     /**
+      * Registers a [WorldPacket] event handler.
+      *

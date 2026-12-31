@@ -17,9 +17,13 @@
 
 // From SC
 void AddSC_ALE();
+//ATRAXIAN Redirect Spell Logic
+void AddSC_ALESpellRedirect();
 
 // Add all
 void Addmod_aleScripts()
 {
     AddSC_ALE();
+    //ATRAXIAN Redirect Spell Logic
+    AddSC_ALESpellRedirect();
 }

@@ -53,6 +53,9 @@ extern "C"
 luaL_Reg GlobalMethods[] =
 {
     // Hooks
+    //ATRAXIAN Redirect Spell Logic
+    { "AddSpellRedirect", &LuaGlobalFunctions::AddSpellRedirect },
+    { "ClearSpellRedirects", &LuaGlobalFunctions::ClearSpellRedirects },
     { "RegisterPacketEvent", &LuaGlobalFunctions::RegisterPacketEvent },
     { "RegisterServerEvent", &LuaGlobalFunctions::RegisterServerEvent },
     { "RegisterPlayerEvent", &LuaGlobalFunctions::RegisterPlayerEvent },

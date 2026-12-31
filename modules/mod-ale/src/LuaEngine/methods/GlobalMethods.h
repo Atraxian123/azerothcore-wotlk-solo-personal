@@ -7,6 +7,8 @@
 #ifndef GLOBALMETHODS_H
 #define GLOBALMETHODS_H
 
+//ATRAXIAN Redirect Spell Logic
+#include "ALESpellRedirect.h"
 #include "BindingMap.h"
 #include "ALEDBCRegistry.h"
 
@@ -906,6 +908,34 @@ namespace LuaGlobalFunctions
     int RegisterBGEvent(lua_State* L)
     {
         return RegisterEventHelper(L, Hooks::REGTYPE_BG);
+    }
+
+    //ATRAXIAN Redirect Spell Logic
+    /**
+     * While a player has the aura, casting the original spell casts the replacement.
+     */
+    int AddSpellRedirect(lua_State* L)
+    {
+        uint32 original = ALE::CHECKVAL<uint32>(L, 1);
+        uint32 replacement = ALE::CHECKVAL<uint32>(L, 2);
+        uint32 auraId = ALE::CHECKVAL<uint32>(L, 3);
+
+        if (!sSpellMgr->GetSpellInfo(original))
+            return luaL_argerror(L, 1, "unknown spell");
+        if (!sSpellMgr->GetSpellInfo(replacement))
+            return luaL_argerror(L, 2, "unknown spell");
+
+        ALESpellRedirect::Add(original, replacement, auraId);
+        return 0;
+    }
+
+    /**
+     * Removes all spell redirects.
+     */
+    int ClearSpellRedirects(lua_State* /*L*/)
+    {
+        ALESpellRedirect::Clear();
+        return 0;
     }
 
     /**

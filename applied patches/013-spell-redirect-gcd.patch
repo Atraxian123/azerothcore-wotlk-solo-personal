@@ -1,0 +1,21 @@
+diff --git a/modules/mod-ale/src/ALESpellRedirect.cpp b/modules/mod-ale/src/ALESpellRedirect.cpp
+index 55566ea..151afb4 100644
+--- a/modules/mod-ale/src/ALESpellRedirect.cpp
++++ b/modules/mod-ale/src/ALESpellRedirect.cpp
+@@ -66,6 +66,16 @@ public:
+             data << uint8(SPELL_FAILED_DONT_REPORT);
+             player->SendDirectMessage(&data);
+ 
++            //ATRAXIAN Redirect Spell Logic
++            // The reply above also cancels the client's global cooldown. Start it again on the
++            // original spell (flag 0x1 = include GCD, 0 = no cooldown of its own).
++            WorldPacket gcd(SMSG_SPELL_COOLDOWN, 8 + 1 + 4 + 4);
++            gcd << player->GetGUID();
++            gcd << uint8(0x1);
++            gcd << uint32(spellId);
++            gcd << uint32(0);
++            player->SendDirectMessage(&gcd);
++
+             spellId = entry.replacement;
+             castCount = 0;
+             return;

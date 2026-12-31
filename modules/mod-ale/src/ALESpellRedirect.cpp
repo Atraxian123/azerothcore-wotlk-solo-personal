@@ -4,6 +4,10 @@
 #include "Opcodes.h"
 #include "Player.h"
 #include "SharedDefines.h"
+//ATRAXIAN Redirect Spell Logic
+#include "SpellInfo.h"
+#include "SpellMgr.h"
+#include <algorithm>
 #include "WorldPacket.h"
 #include <mutex>
 #include <shared_mutex>
@@ -54,12 +58,37 @@ public:
             if (!player->HasAura(entry.aura))
                 continue;
 
+            //ATRAXIAN Redirect Spell Logic
+            // Already casting: leave the request unswapped so the core rejects it as usual.
+            // With castCount 0 the core would skip that check and restart the cast.
+            if (player->IsNonMeleeSpellCast(false, true, true))
+                return;
+
             // Silently close the client's pending request for the original spell
             WorldPacket data(SMSG_CAST_FAILED, 1 + 4 + 1);
             data << uint8(castCount);
             data << uint32(spellId);
             data << uint8(SPELL_FAILED_DONT_REPORT);
             player->SendDirectMessage(&data);
+
+            //ATRAXIAN Redirect Spell Logic
+            // The reply above also cancels the client's global cooldown. Show it again on both
+            // spells, with an explicit duration so it does not depend on the client's spell data.
+            if (SpellInfo const* info = sSpellMgr->GetSpellInfo(entry.replacement))
+            {
+                uint32 duration = info->StartRecoveryTime;
+
+                // Haste shortens the 1.5s caster global cooldown, down to 1s
+                if (info->StartRecoveryCategory == 133 && duration == 1500 && info->DmgClass == SPELL_DAMAGE_CLASS_MAGIC)
+                    duration = std::max<uint32>(1000, uint32(duration * player->GetFloatValue(UNIT_MOD_CAST_SPEED)));
+
+                WorldPacket gcd(SMSG_SPELL_COOLDOWN, 8 + 1 + (4 + 4) * 2);
+                gcd << player->GetGUID();
+                gcd << uint8(0x1); // include GCD
+                gcd << uint32(spellId) << duration;
+                gcd << uint32(entry.replacement) << duration;
+                player->SendDirectMessage(&gcd);
+            }
 
             spellId = entry.replacement;
             castCount = 0;

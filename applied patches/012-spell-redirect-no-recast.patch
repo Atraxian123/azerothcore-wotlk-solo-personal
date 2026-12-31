@@ -1,0 +1,17 @@
+diff --git a/modules/mod-ale/src/ALESpellRedirect.cpp b/modules/mod-ale/src/ALESpellRedirect.cpp
+index ad4de12..6935810 100644
+--- a/modules/mod-ale/src/ALESpellRedirect.cpp
++++ b/modules/mod-ale/src/ALESpellRedirect.cpp
+@@ -54,6 +54,12 @@ public:
+             if (!player->HasAura(entry.aura))
+                 continue;
+ 
++            //ATRAXIAN Redirect Spell Logic
++            // Already casting: leave the request unswapped so the core rejects it as usual.
++            // With castCount 0 the core would skip that check and restart the cast.
++            if (player->IsNonMeleeSpellCast(false, true, true))
++                return;
++
+             // Silently close the client's pending request for the original spell
+             WorldPacket data(SMSG_CAST_FAILED, 1 + 4 + 1);
+             data << uint8(castCount);

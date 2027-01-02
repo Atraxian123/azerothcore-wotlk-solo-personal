@@ -15,6 +15,9 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+//ATRAXIAN Spell School
+#include <map>
+#include <mutex>
 #include "SpellInfo.h"
 #include "Chat.h"
 #include "ConditionMgr.h"
@@ -1895,6 +1898,27 @@ bool SpellInfo::CheckTargetCreatureType(Unit const* target) const
 SpellSchoolMask SpellInfo::GetSchoolMask() const
 {
     return SpellSchoolMask(SchoolMask);
+}
+
+//ATRAXIAN Spell School
+SpellInfo const* SpellInfo::GetSchoolVariant(uint32 schoolMask) const
+{
+    // Never freed: auras keep the pointer after the Spell is gone, and the copies
+    // share the target condition lists of the original, so they must not delete them
+    static std::mutex lock;
+    static std::map<std::pair<uint32, uint32>, SpellInfo*> variants;
+
+    std::lock_guard<std::mutex> guard(lock);
+    SpellInfo*& variant = variants[{ Id, schoolMask }];
+    if (!variant)
+    {
+        variant = new SpellInfo(*this);
+        variant->SchoolMask = schoolMask;
+        for (SpellEffectInfo& effect : variant->Effects)
+            effect._spellInfo = variant;
+    }
+
+    return variant;
 }
 
 uint64 SpellInfo::GetAllEffectsMechanicMask() const

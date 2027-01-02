@@ -307,6 +307,8 @@ private:
 class SpellEffectInfo
 {
     SpellInfo const* _spellInfo;
+    //ATRAXIAN Spell School
+    friend class SpellInfo;
 public:
     uint8     EffectIndex;
     uint32    Effect;
@@ -559,6 +561,9 @@ public:
     bool ValidateAttribute6SpellDamageMods(Unit const* caster, const AuraEffect* auraEffect, bool isDot) const;
 
     SpellSchoolMask GetSchoolMask() const;
+    //ATRAXIAN Spell School
+    // Copy of this spell with another school, cached for the whole server lifetime
+    SpellInfo const* GetSchoolVariant(uint32 schoolMask) const;
     uint64 GetAllEffectsMechanicMask() const;
     uint64 GetEffectMechanicMask(uint8 effIndex) const;
     uint64 GetSpellMechanicMaskByEffectMask(uint32 effectMask) const;

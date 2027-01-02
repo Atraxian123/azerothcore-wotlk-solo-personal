@@ -49,6 +49,16 @@ void ALE::OnSpellCast(Unit* caster, Spell* spell, SpellInfo const* spellInfo, bo
     CallAllFunctions(SpellEventBindings, key);
 }
 
+//ATRAXIAN Spell Interrupt Flags
+void ALE::OnSpellBeforePrepare(Unit* caster, Spell* spell, SpellInfo const* spellInfo)
+{
+    START_HOOK(SPELL_EVENT_ON_BEFORE_PREPARE, spellInfo->Id);
+    Push(caster);
+    Push(spell);
+
+    CallAllFunctions(SpellEventBindings, key);
+}
+
 void ALE::OnSpellPrepare(Unit* caster, Spell* spell, SpellInfo const* spellInfo)
 {
     START_HOOK(SPELL_EVENT_ON_PREPARE, spellInfo->Id);

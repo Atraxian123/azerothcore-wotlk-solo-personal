@@ -15,6 +15,8 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+//ATRAXIAN Spell Interrupt Flags
+#include "Spell.h"
 #include "Chat.h"
 #include "ALEEventMgr.h"
 #include "Log.h"
@@ -1010,7 +1012,9 @@ public:
         ALLSPELLHOOK_ON_DUMMY_EFFECT_ITEM,
         ALLSPELLHOOK_ON_CAST_CANCEL,
         ALLSPELLHOOK_ON_CAST,
-        ALLSPELLHOOK_ON_PREPARE
+        ALLSPELLHOOK_ON_PREPARE,
+        //ATRAXIAN Spell Interrupt Flags
+        ALLSPELLHOOK_CAN_PREPARE
     }) { }
 
     void OnDummyEffect(WorldObject* caster, uint32 spellID, SpellEffIndex effIndex, GameObject* gameObjTarget) override
@@ -1036,6 +1040,13 @@ public:
     void OnSpellCast(Spell* spell, Unit* caster, SpellInfo const* spellInfo, bool skipCheck) override
     {
         sALE->OnSpellCast(caster, spell, spellInfo, skipCheck);
+    }
+
+    //ATRAXIAN Spell Interrupt Flags
+    bool CanPrepare(Spell* spell, SpellCastTargets const* /*targets*/, AuraEffect const* /*triggeredByAura*/) override
+    {
+        sALE->OnSpellBeforePrepare(spell->GetCaster(), spell, spell->GetSpellInfo());
+        return true;
     }
 
     void OnSpellPrepare(Spell* spell, Unit* caster, SpellInfo const* spellInfo) override

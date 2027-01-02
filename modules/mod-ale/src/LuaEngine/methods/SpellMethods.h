@@ -175,6 +175,48 @@ namespace LuaSpell
         return 0;
     }
 
+    //ATRAXIAN Spell Interrupt Flags
+    /**
+     * Returns the interrupt flags of this cast.
+     */
+    int GetInterruptFlags(lua_State* L, Spell* spell)
+    {
+        ALE::Push(L, spell->GetInterruptFlags());
+        return 1;
+    }
+
+    /**
+     * Sets the interrupt flags of this cast only. Use in SPELL_EVENT_ON_BEFORE_PREPARE.
+     */
+    int SetInterruptFlags(lua_State* L, Spell* spell)
+    {
+        spell->SetInterruptFlags(ALE::CHECKVAL<uint32>(L, 2));
+        return 0;
+    }
+
+    //ATRAXIAN Spell School
+    /**
+     * Returns the school mask of this cast.
+     */
+    int GetSchoolMask(lua_State* L, Spell* spell)
+    {
+        ALE::Push(L, uint32(spell->GetSpellSchoolMask()));
+        return 1;
+    }
+
+    /**
+     * Sets the school mask of this cast only. Use in SPELL_EVENT_ON_BEFORE_PREPARE.
+     */
+    int SetSchoolMask(lua_State* L, Spell* spell)
+    {
+        uint32 mask = ALE::CHECKVAL<uint32>(L, 2);
+        if (!mask || mask > SPELL_SCHOOL_MASK_ALL)
+            return luaL_argerror(L, 2, "school mask must be between 1 and 127");
+        if (!spell->SetSchoolMask(mask))
+            return luaL_error(L, "SetSchoolMask only works before the cast is prepared");
+        return 0;
+    }
+
     /**
      * Cancels the [Spell].
      */

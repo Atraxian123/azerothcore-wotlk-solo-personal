@@ -1,0 +1,172 @@
+diff --git a/modules/mod-ale/src/ALE_SC.cpp b/modules/mod-ale/src/ALE_SC.cpp
+index ec918fb..ebef90a 100644
+--- a/modules/mod-ale/src/ALE_SC.cpp
++++ b/modules/mod-ale/src/ALE_SC.cpp
+@@ -15,6 +15,8 @@
+  * with this program. If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++//ATRAXIAN Spell Interrupt Flags
++#include "Spell.h"
+ #include "Chat.h"
+ #include "ALEEventMgr.h"
+ #include "Log.h"
+diff --git a/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp b/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp
+index 68b7885..9c0b508 100644
+--- a/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp
++++ b/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp
+@@ -1138,6 +1138,9 @@ ALERegister<Spell> SpellMethods[] =
+     //ATRAXIAN Spell Interrupt Flags
+     { "GetInterruptFlags", &LuaSpell::GetInterruptFlags },
+     { "SetInterruptFlags", &LuaSpell::SetInterruptFlags },
++    //ATRAXIAN Spell School
++    { "GetSchoolMask", &LuaSpell::GetSchoolMask },
++    { "SetSchoolMask", &LuaSpell::SetSchoolMask },
+     { "Cancel", &LuaSpell::Cancel },
+     { "Cast", &LuaSpell::Cast },
+     { "Finish", &LuaSpell::Finish },
+diff --git a/modules/mod-ale/src/LuaEngine/methods/SpellMethods.h b/modules/mod-ale/src/LuaEngine/methods/SpellMethods.h
+index 28867a6..c3a512b 100644
+--- a/modules/mod-ale/src/LuaEngine/methods/SpellMethods.h
++++ b/modules/mod-ale/src/LuaEngine/methods/SpellMethods.h
+@@ -194,6 +194,29 @@ namespace LuaSpell
+         return 0;
+     }
+ 
++    //ATRAXIAN Spell School
++    /**
++     * Returns the school mask of this cast.
++     */
++    int GetSchoolMask(lua_State* L, Spell* spell)
++    {
++        ALE::Push(L, uint32(spell->GetSpellSchoolMask()));
++        return 1;
++    }
++
++    /**
++     * Sets the school mask of this cast only. Use in SPELL_EVENT_ON_BEFORE_PREPARE.
++     */
++    int SetSchoolMask(lua_State* L, Spell* spell)
++    {
++        uint32 mask = ALE::CHECKVAL<uint32>(L, 2);
++        if (!mask || mask > SPELL_SCHOOL_MASK_ALL)
++            return luaL_argerror(L, 2, "school mask must be between 1 and 127");
++        if (!spell->SetSchoolMask(mask))
++            return luaL_error(L, "SetSchoolMask only works before the cast is prepared");
++        return 0;
++    }
++
+     /**
+      * Cancels the [Spell].
+      */
+diff --git a/src/server/game/Spells/Spell.cpp b/src/server/game/Spells/Spell.cpp
+index 84ef340..f7deb2d 100644
+--- a/src/server/game/Spells/Spell.cpp
++++ b/src/server/game/Spells/Spell.cpp
+@@ -3449,6 +3449,17 @@ bool Spell::UpdateChanneledTargetList()
+     return channelTargetEffectMask == 0;
+ }
+ 
++//ATRAXIAN Spell School
++bool Spell::SetSchoolMask(uint32 schoolMask)
++{
++    if (m_spellState != SPELL_STATE_NULL)
++        return false;
++
++    m_spellInfo = m_spellInfo->GetSchoolVariant(schoolMask);
++    m_spellSchoolMask = SpellSchoolMask(schoolMask);
++    return true;
++}
++
+ SpellCastResult Spell::prepare(SpellCastTargets const* targets, AuraEffect const* triggeredByAura)
+ {
+     if (m_CastItem)
+diff --git a/src/server/game/Spells/Spell.h b/src/server/game/Spells/Spell.h
+index 051c95b..e46e791 100644
+--- a/src/server/game/Spells/Spell.h
++++ b/src/server/game/Spells/Spell.h
+@@ -533,7 +533,8 @@ public:
+     void HandleEffects(Unit* pUnitTarget, Item* pItemTarget, GameObject* pGOTarget, uint32 i, SpellEffectHandleMode mode);
+     void HandleThreatSpells();
+ 
+-    SpellInfo const* const m_spellInfo;
++    //ATRAXIAN Spell School
++    SpellInfo const* m_spellInfo;                      // not const: SetSchoolMask can replace it
+     Item* m_CastItem;
+     Item* m_weaponItem;
+     ObjectGuid m_castItemGUID;
+@@ -615,6 +616,9 @@ public:
+     [[nodiscard]] TriggerCastFlags GetTriggeredCastFlags() const { return _triggeredCastFlags; }
+ 
+     [[nodiscard]] SpellSchoolMask GetSpellSchoolMask() const { return m_spellSchoolMask; }
++    //ATRAXIAN Spell School
++    // Changes the school of this cast only. Returns false once the cast has started
++    bool SetSchoolMask(uint32 schoolMask);
+ 
+  protected:
+     bool HasGlobalCooldown() const;
+diff --git a/src/server/game/Spells/SpellInfo.cpp b/src/server/game/Spells/SpellInfo.cpp
+index 100c2b3..1f76882 100644
+--- a/src/server/game/Spells/SpellInfo.cpp
++++ b/src/server/game/Spells/SpellInfo.cpp
+@@ -15,6 +15,9 @@
+  * with this program. If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++//ATRAXIAN Spell School
++#include <map>
++#include <mutex>
+ #include "SpellInfo.h"
+ #include "Chat.h"
+ #include "ConditionMgr.h"
+@@ -1897,6 +1900,27 @@ SpellSchoolMask SpellInfo::GetSchoolMask() const
+     return SpellSchoolMask(SchoolMask);
+ }
+ 
++//ATRAXIAN Spell School
++SpellInfo const* SpellInfo::GetSchoolVariant(uint32 schoolMask) const
++{
++    // Never freed: auras keep the pointer after the Spell is gone, and the copies
++    // share the target condition lists of the original, so they must not delete them
++    static std::mutex lock;
++    static std::map<std::pair<uint32, uint32>, SpellInfo*> variants;
++
++    std::lock_guard<std::mutex> guard(lock);
++    SpellInfo*& variant = variants[{ Id, schoolMask }];
++    if (!variant)
++    {
++        variant = new SpellInfo(*this);
++        variant->SchoolMask = schoolMask;
++        for (SpellEffectInfo& effect : variant->Effects)
++            effect._spellInfo = variant;
++    }
++
++    return variant;
++}
++
+ uint64 SpellInfo::GetAllEffectsMechanicMask() const
+ {
+     uint64 mask = 0;
+diff --git a/src/server/game/Spells/SpellInfo.h b/src/server/game/Spells/SpellInfo.h
+index 5167959..85dff8b 100644
+--- a/src/server/game/Spells/SpellInfo.h
++++ b/src/server/game/Spells/SpellInfo.h
+@@ -307,6 +307,8 @@ private:
+ class SpellEffectInfo
+ {
+     SpellInfo const* _spellInfo;
++    //ATRAXIAN Spell School
++    friend class SpellInfo;
+ public:
+     uint8     EffectIndex;
+     uint32    Effect;
+@@ -559,6 +561,9 @@ public:
+     bool ValidateAttribute6SpellDamageMods(Unit const* caster, const AuraEffect* auraEffect, bool isDot) const;
+ 
+     SpellSchoolMask GetSchoolMask() const;
++    //ATRAXIAN Spell School
++    // Copy of this spell with another school, cached for the whole server lifetime
++    SpellInfo const* GetSchoolVariant(uint32 schoolMask) const;
+     uint64 GetAllEffectsMechanicMask() const;
+     uint64 GetEffectMechanicMask(uint8 effIndex) const;
+     uint64 GetSpellMechanicMaskByEffectMask(uint32 effectMask) const;

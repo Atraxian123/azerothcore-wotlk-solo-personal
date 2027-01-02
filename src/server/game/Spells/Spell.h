@@ -533,7 +533,8 @@ public:
     void HandleEffects(Unit* pUnitTarget, Item* pItemTarget, GameObject* pGOTarget, uint32 i, SpellEffectHandleMode mode);
     void HandleThreatSpells();
 
-    SpellInfo const* const m_spellInfo;
+    //ATRAXIAN Spell School
+    SpellInfo const* m_spellInfo;                      // not const: SetSchoolMask can replace it
     Item* m_CastItem;
     Item* m_weaponItem;
     ObjectGuid m_castItemGUID;
@@ -561,6 +562,10 @@ public:
     UsedSpellMods m_appliedMods;
 
     int32 GetCastTime() const { return m_casttime; }
+    //ATRAXIAN Spell Interrupt Flags
+    // Per-cast copy of SpellInfo::InterruptFlags, so scripts can change one cast only
+    uint32 GetInterruptFlags() const { return m_interruptFlags; }
+    void SetInterruptFlags(uint32 flags) { m_interruptFlags = flags; }
     bool IsAutoRepeat() const { return m_autoRepeat; }
     void SetAutoRepeat(bool rep) { m_autoRepeat = rep; }
     void ReSetTimer() { m_timer = m_casttime > 0 ? m_casttime : 0; }
@@ -611,6 +616,9 @@ public:
     [[nodiscard]] TriggerCastFlags GetTriggeredCastFlags() const { return _triggeredCastFlags; }
 
     [[nodiscard]] SpellSchoolMask GetSpellSchoolMask() const { return m_spellSchoolMask; }
+    //ATRAXIAN Spell School
+    // Changes the school of this cast only. Returns false once the cast has started
+    bool SetSchoolMask(uint32 schoolMask);
 
  protected:
     bool HasGlobalCooldown() const;
@@ -637,6 +645,8 @@ public:
     SpellSchoolMask m_spellSchoolMask;                  // Spell school (can be overwrite for some spells (wand shoot for example)
     WeaponAttackType m_attackType;                      // For weapon based attack
     int32 m_powerCost;                                  // Calculated spell cost     initialized only in Spell::prepare
+    //ATRAXIAN Spell Interrupt Flags
+    uint32 m_interruptFlags;
     int32 m_casttime;                                   // Calculated spell cast time initialized only in Spell::prepare
     int32 m_channeledDuration;                          // Calculated channeled spell duration in order to calculate correct pushback.
     bool m_canReflect;                                  // can reflect this spell?

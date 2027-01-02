@@ -1136,6 +1136,12 @@ ALERegister<Spell> SpellMethods[] =
     { "IsAutoRepeat", &LuaSpell::IsAutoRepeat },
 
     // Other
+    //ATRAXIAN Spell Interrupt Flags
+    { "GetInterruptFlags", &LuaSpell::GetInterruptFlags },
+    { "SetInterruptFlags", &LuaSpell::SetInterruptFlags },
+    //ATRAXIAN Spell School
+    { "GetSchoolMask", &LuaSpell::GetSchoolMask },
+    { "SetSchoolMask", &LuaSpell::SetSchoolMask },
     { "Cancel", &LuaSpell::Cancel },
     { "Cast", &LuaSpell::Cast },
     { "Finish", &LuaSpell::Finish },

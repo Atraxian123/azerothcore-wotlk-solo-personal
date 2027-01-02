@@ -409,6 +409,8 @@ namespace Hooks
         SPELL_EVENT_ON_PREPARE                          = 1, // (event, caster, spell)
         SPELL_EVENT_ON_CAST                             = 2, // (event, caster, spell, skipCheck)
         SPELL_EVENT_ON_CAST_CANCEL                      = 3, // (event, caster, spell, bySelf)
+        //ATRAXIAN Spell Interrupt Flags
+        SPELL_EVENT_ON_BEFORE_PREPARE                   = 4, // (event, caster, spell) - before cast checks
         SPELL_EVENT_COUNT
     };
 

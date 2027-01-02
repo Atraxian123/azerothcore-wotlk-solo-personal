@@ -1,0 +1,225 @@
+diff --git a/modules/mod-ale/src/ALE_SC.cpp b/modules/mod-ale/src/ALE_SC.cpp
+index 2f1fd9c..ec918fb 100644
+--- a/modules/mod-ale/src/ALE_SC.cpp
++++ b/modules/mod-ale/src/ALE_SC.cpp
+@@ -1010,7 +1010,9 @@ public:
+         ALLSPELLHOOK_ON_DUMMY_EFFECT_ITEM,
+         ALLSPELLHOOK_ON_CAST_CANCEL,
+         ALLSPELLHOOK_ON_CAST,
+-        ALLSPELLHOOK_ON_PREPARE
++        ALLSPELLHOOK_ON_PREPARE,
++        //ATRAXIAN Spell Interrupt Flags
++        ALLSPELLHOOK_CAN_PREPARE
+     }) { }
+ 
+     void OnDummyEffect(WorldObject* caster, uint32 spellID, SpellEffIndex effIndex, GameObject* gameObjTarget) override
+@@ -1038,6 +1040,13 @@ public:
+         sALE->OnSpellCast(caster, spell, spellInfo, skipCheck);
+     }
+ 
++    //ATRAXIAN Spell Interrupt Flags
++    bool CanPrepare(Spell* spell, SpellCastTargets const* /*targets*/, AuraEffect const* /*triggeredByAura*/) override
++    {
++        sALE->OnSpellBeforePrepare(spell->GetCaster(), spell, spell->GetSpellInfo());
++        return true;
++    }
++
+     void OnSpellPrepare(Spell* spell, Unit* caster, SpellInfo const* spellInfo) override
+     {
+         sALE->OnSpellPrepare(caster, spell, spellInfo);
+diff --git a/modules/mod-ale/src/LuaEngine/Hooks.h b/modules/mod-ale/src/LuaEngine/Hooks.h
+index dea618a..b7338e2 100644
+--- a/modules/mod-ale/src/LuaEngine/Hooks.h
++++ b/modules/mod-ale/src/LuaEngine/Hooks.h
+@@ -409,6 +409,8 @@ namespace Hooks
+         SPELL_EVENT_ON_PREPARE                          = 1, // (event, caster, spell)
+         SPELL_EVENT_ON_CAST                             = 2, // (event, caster, spell, skipCheck)
+         SPELL_EVENT_ON_CAST_CANCEL                      = 3, // (event, caster, spell, bySelf)
++        //ATRAXIAN Spell Interrupt Flags
++        SPELL_EVENT_ON_BEFORE_PREPARE                   = 4, // (event, caster, spell) - before cast checks
+         SPELL_EVENT_COUNT
+     };
+ 
+diff --git a/modules/mod-ale/src/LuaEngine/LuaEngine.h b/modules/mod-ale/src/LuaEngine/LuaEngine.h
+index e2edab4..c7a1bd2 100644
+--- a/modules/mod-ale/src/LuaEngine/LuaEngine.h
++++ b/modules/mod-ale/src/LuaEngine/LuaEngine.h
+@@ -601,6 +601,8 @@ public:
+   
+     /* Spell */
+     void OnSpellPrepare(Unit* caster, Spell* spell, SpellInfo const* spellInfo);
++    //ATRAXIAN Spell Interrupt Flags
++    void OnSpellBeforePrepare(Unit* caster, Spell* spell, SpellInfo const* spellInfo);
+     void OnSpellCast(Unit* caster, Spell* spell, SpellInfo const* spellInfo, bool skipCheck);
+     void OnSpellCastCancel(Unit* caster, Spell* spell, SpellInfo const* spellInfo, bool bySelf);
+ 
+diff --git a/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp b/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp
+index eaf916b..68b7885 100644
+--- a/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp
++++ b/modules/mod-ale/src/LuaEngine/LuaFunctions.cpp
+@@ -1135,6 +1135,9 @@ ALERegister<Spell> SpellMethods[] =
+     { "IsAutoRepeat", &LuaSpell::IsAutoRepeat },
+ 
+     // Other
++    //ATRAXIAN Spell Interrupt Flags
++    { "GetInterruptFlags", &LuaSpell::GetInterruptFlags },
++    { "SetInterruptFlags", &LuaSpell::SetInterruptFlags },
+     { "Cancel", &LuaSpell::Cancel },
+     { "Cast", &LuaSpell::Cast },
+     { "Finish", &LuaSpell::Finish },
+diff --git a/modules/mod-ale/src/LuaEngine/hooks/SpellHooks.cpp b/modules/mod-ale/src/LuaEngine/hooks/SpellHooks.cpp
+index 8c08018..6d8c7d8 100644
+--- a/modules/mod-ale/src/LuaEngine/hooks/SpellHooks.cpp
++++ b/modules/mod-ale/src/LuaEngine/hooks/SpellHooks.cpp
+@@ -49,6 +49,16 @@ void ALE::OnSpellCast(Unit* caster, Spell* spell, SpellInfo const* spellInfo, bo
+     CallAllFunctions(SpellEventBindings, key);
+ }
+ 
++//ATRAXIAN Spell Interrupt Flags
++void ALE::OnSpellBeforePrepare(Unit* caster, Spell* spell, SpellInfo const* spellInfo)
++{
++    START_HOOK(SPELL_EVENT_ON_BEFORE_PREPARE, spellInfo->Id);
++    Push(caster);
++    Push(spell);
++
++    CallAllFunctions(SpellEventBindings, key);
++}
++
+ void ALE::OnSpellPrepare(Unit* caster, Spell* spell, SpellInfo const* spellInfo)
+ {
+     START_HOOK(SPELL_EVENT_ON_PREPARE, spellInfo->Id);
+diff --git a/modules/mod-ale/src/LuaEngine/methods/SpellMethods.h b/modules/mod-ale/src/LuaEngine/methods/SpellMethods.h
+index 52c14ef..28867a6 100644
+--- a/modules/mod-ale/src/LuaEngine/methods/SpellMethods.h
++++ b/modules/mod-ale/src/LuaEngine/methods/SpellMethods.h
+@@ -175,6 +175,25 @@ namespace LuaSpell
+         return 0;
+     }
+ 
++    //ATRAXIAN Spell Interrupt Flags
++    /**
++     * Returns the interrupt flags of this cast.
++     */
++    int GetInterruptFlags(lua_State* L, Spell* spell)
++    {
++        ALE::Push(L, spell->GetInterruptFlags());
++        return 1;
++    }
++
++    /**
++     * Sets the interrupt flags of this cast only. Use in SPELL_EVENT_ON_BEFORE_PREPARE.
++     */
++    int SetInterruptFlags(lua_State* L, Spell* spell)
++    {
++        spell->SetInterruptFlags(ALE::CHECKVAL<uint32>(L, 2));
++        return 0;
++    }
++
+     /**
+      * Cancels the [Spell].
+      */
+diff --git a/src/server/game/Entities/Unit/Unit.cpp b/src/server/game/Entities/Unit/Unit.cpp
+index fc35ab4..794431c 100644
+--- a/src/server/game/Entities/Unit/Unit.cpp
++++ b/src/server/game/Entities/Unit/Unit.cpp
+@@ -1072,7 +1072,8 @@ uint32 Unit::DealDamage(Unit* attacker, Unit* victim, uint32 damage, CleanDamage
+                 {
+                     if (spell->getState() == SPELL_STATE_PREPARING)
+                     {
+-                        uint32 interruptFlags = spell->m_spellInfo->InterruptFlags;
++                        //ATRAXIAN Spell Interrupt Flags
++                        uint32 interruptFlags = spell->GetInterruptFlags();
+                         if (interruptFlags & SPELL_INTERRUPT_FLAG_ABORT_ON_DMG)
+                         {
+                             victim->InterruptNonMeleeSpells(false);
+@@ -1317,7 +1318,8 @@ uint32 Unit::DealDamage(Unit* attacker, Unit* victim, uint32 damage, CleanDamage
+                     {
+                         if (spell->getState() == SPELL_STATE_PREPARING)
+                         {
+-                            uint32 interruptFlags = spell->m_spellInfo->InterruptFlags;
++                            //ATRAXIAN Spell Interrupt Flags
++                            uint32 interruptFlags = spell->GetInterruptFlags();
+                             if (interruptFlags & SPELL_INTERRUPT_FLAG_ABORT_ON_DMG)
+                             {
+                                 victim->InterruptNonMeleeSpells(false);
+diff --git a/src/server/game/Spells/Spell.cpp b/src/server/game/Spells/Spell.cpp
+index adcd438..84ef340 100644
+--- a/src/server/game/Spells/Spell.cpp
++++ b/src/server/game/Spells/Spell.cpp
+@@ -633,6 +633,8 @@ Spell::Spell(Unit* caster, SpellInfo const* info, TriggerCastFlags triggerFlags,
+     }
+ 
+     m_spellState = SPELL_STATE_NULL;
++    //ATRAXIAN Spell Interrupt Flags
++    m_interruptFlags = m_spellInfo->InterruptFlags;
+     _triggeredCastFlags = triggerFlags;
+     if (info->HasAttribute(SPELL_ATTR4_ALLOW_CAST_WHILE_CASTING))
+         _triggeredCastFlags = TriggerCastFlags(uint32(_triggeredCastFlags) | TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_CAST_DIRECTLY);
+@@ -3560,7 +3562,8 @@ SpellCastResult Spell::prepare(SpellCastTargets const* targets, AuraEffect const
+ 
+     // don't allow channeled spells / spells with cast time to be casted while moving
+     // (even if they are interrupted on moving, spells with almost immediate effect get to have their effect processed before movement interrupter kicks in)
+-    if ((m_spellInfo->IsChanneled() || m_casttime) && m_caster->IsPlayer() && m_caster->isMoving() && m_spellInfo->InterruptFlags & SPELL_INTERRUPT_FLAG_MOVEMENT && !IsTriggered())
++    //ATRAXIAN Spell Interrupt Flags
++    if ((m_spellInfo->IsChanneled() || m_casttime) && m_caster->IsPlayer() && m_caster->isMoving() && m_interruptFlags & SPELL_INTERRUPT_FLAG_MOVEMENT && !IsTriggered())
+     {
+         // 1. Has casttime, 2. Or doesn't have flag to allow action during channel
+         if (m_casttime || !m_spellInfo->IsActionAllowedChannel())
+@@ -4408,7 +4411,8 @@ void Spell::update(uint32 difftime)
+     // check if the player caster has moved before the spell finished
+     // xinef: added preparing state (real cast, skip channels as they have other flags for this)
+     if ((m_caster->IsPlayer() && m_timer != 0) &&
+-            m_caster->isMoving() && (m_spellInfo->InterruptFlags & SPELL_INTERRUPT_FLAG_MOVEMENT) && m_spellState == SPELL_STATE_PREPARING &&
++            //ATRAXIAN Spell Interrupt Flags
++            m_caster->isMoving() && (m_interruptFlags & SPELL_INTERRUPT_FLAG_MOVEMENT) && m_spellState == SPELL_STATE_PREPARING &&
+             (m_spellInfo->Effects[0].Effect != SPELL_EFFECT_STUCK || !m_caster->HasUnitMovementFlag(MOVEMENTFLAG_FALLING_FAR)))
+     {
+         // don't cancel for melee, autorepeat, triggered and instant spells
+@@ -8160,7 +8164,8 @@ bool Spell::IsIgnoringCooldowns() const
+ bool Spell::IsAutoActionResetSpell() const
+ {
+     /// @todo changed SPELL_INTERRUPT_FLAG_AUTOATTACK -> SPELL_INTERRUPT_FLAG_INTERRUPT to fix compile - is this check correct at all?
+-    if (IsTriggered() || !(m_spellInfo->InterruptFlags & SPELL_INTERRUPT_FLAG_INTERRUPT))
++    //ATRAXIAN Spell Interrupt Flags
++    if (IsTriggered() || !(m_interruptFlags & SPELL_INTERRUPT_FLAG_INTERRUPT))
+     {
+         return false;
+     }
+diff --git a/src/server/game/Spells/Spell.h b/src/server/game/Spells/Spell.h
+index 2eed02a..051c95b 100644
+--- a/src/server/game/Spells/Spell.h
++++ b/src/server/game/Spells/Spell.h
+@@ -561,6 +561,10 @@ public:
+     UsedSpellMods m_appliedMods;
+ 
+     int32 GetCastTime() const { return m_casttime; }
++    //ATRAXIAN Spell Interrupt Flags
++    // Per-cast copy of SpellInfo::InterruptFlags, so scripts can change one cast only
++    uint32 GetInterruptFlags() const { return m_interruptFlags; }
++    void SetInterruptFlags(uint32 flags) { m_interruptFlags = flags; }
+     bool IsAutoRepeat() const { return m_autoRepeat; }
+     void SetAutoRepeat(bool rep) { m_autoRepeat = rep; }
+     void ReSetTimer() { m_timer = m_casttime > 0 ? m_casttime : 0; }
+@@ -637,6 +641,8 @@ public:
+     SpellSchoolMask m_spellSchoolMask;                  // Spell school (can be overwrite for some spells (wand shoot for example)
+     WeaponAttackType m_attackType;                      // For weapon based attack
+     int32 m_powerCost;                                  // Calculated spell cost     initialized only in Spell::prepare
++    //ATRAXIAN Spell Interrupt Flags
++    uint32 m_interruptFlags;
+     int32 m_casttime;                                   // Calculated spell cast time initialized only in Spell::prepare
+     int32 m_channeledDuration;                          // Calculated channeled spell duration in order to calculate correct pushback.
+     bool m_canReflect;                                  // can reflect this spell?
+diff --git a/src/server/game/Spells/SpellEffects.cpp b/src/server/game/Spells/SpellEffects.cpp
+index a5f0986..16edd45 100644
+--- a/src/server/game/Spells/SpellEffects.cpp
++++ b/src/server/game/Spells/SpellEffects.cpp
+@@ -3755,7 +3755,8 @@ void Spell::EffectInterruptCast(SpellEffIndex effIndex)
+             if ((spell->getState() == SPELL_STATE_CASTING
+                     || (spell->getState() == SPELL_STATE_PREPARING && spell->GetCastTime() > 0.0f))
+                     && curSpellInfo->PreventionType == SPELL_PREVENTION_TYPE_SILENCE
+-                    && ((i == CURRENT_GENERIC_SPELL && curSpellInfo->InterruptFlags & SPELL_INTERRUPT_FLAG_INTERRUPT)
++                    //ATRAXIAN Spell Interrupt Flags
++                    && ((i == CURRENT_GENERIC_SPELL && spell->GetInterruptFlags() & SPELL_INTERRUPT_FLAG_INTERRUPT)
+                         || (i == CURRENT_CHANNELED_SPELL && curSpellInfo->ChannelInterruptFlags & CHANNEL_INTERRUPT_FLAG_INTERRUPT)))
+             {
+                 if (m_originalCaster)
